@@ -22,12 +22,23 @@ from ied_detector.data_loader import (
     load_recording,
 )
 from ied_detector.displayer import BidsEventsDisplayer, DummyDisplayer
-from ied_detector.signal_utils import bandpass, group_by_shaft, notch, robust_scale, to_bipolar
+from ied_detector.signal_utils import (
+    bandpass,
+    bipolar_parts,
+    group_by_shaft,
+    is_bipolar_name,
+    notch,
+    robust_scale,
+    spectral_summary,
+    to_bipolar,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FILTER_MARGIN_SEC = 1.0
 EVENT_COLOR = "#d62728"
 TRACE_COLOR = "#1f2a44"
+RAW_OVERLAY_COLOR = "rgba(150, 150, 150, 0.6)"
+TRACE_SPACING_STD = 8.0
 LABEL_ICONS = {"IED": "🔴", "Non-IED": "🟢", "Uncertain": "🟡"}
 LABEL_SHORTCUTS = {"IED": "1", "Non-IED": "2", "Uncertain": "3"}
 SOURCE_EXPERT = "Expert annotations (BIDS events)"
@@ -100,14 +111,26 @@ def sidebar() -> dict:
 
     sb.header("📈 Display")
     pad = sb.slider("Context padding ± (s)", 0.5, 10.0, 2.0, 0.5)
-    montage = sb.radio("Montage", ["Raw (monopolar)", "Bipolar"], horizontal=True)
+    montage = sb.radio(
+        "Montage",
+        ["Monopolar", "Bipolar"],
+        horizontal=True,
+        help="Monopolar: single contacts as recorded. Bipolar: the file's own bipolar channels (e.g. LA1-LA2) "
+        "if it has any, otherwise adjacent-contact differences computed from the monopolar contacts.",
+    )
     c1, c2 = sb.columns(2)
     use_bp = c1.toggle("Bandpass", value=True)
     use_notch = c2.toggle("Notch", value=True)
     bp = sb.slider("Bandpass (Hz)", 0.1, 500.0, (1.0, 70.0), 0.1, disabled=not use_bp)
     notch_freq = sb.radio("Line frequency (Hz)", [50, 60], horizontal=True, disabled=not use_notch)
-    gain = sb.slider("Gain", 0.1, 10.0, 1.0, 0.1)
-    spacing = sb.slider("Trace spacing (× robust std)", 1.0, 30.0, 8.0, 0.5)
+    overlay_raw = sb.toggle(
+        "Overlay unfiltered traces",
+        value=False,
+        disabled=not (use_bp or use_notch),
+        help="Draw the unfiltered signal in grey behind each filtered trace to see what the filters change.",
+    )
+    gain = sb.slider("Gain", 0.1, 10.0, 1.0, 0.1, help="Amplitude multiplier of every trace.")
+    row_px = sb.slider("Row height (px)", 12, 80, 28, 2, help="Vertical space per channel; changes the plot height.")
 
     return dict(
         info=info,
@@ -122,55 +145,90 @@ def sidebar() -> dict:
         bipolar=montage == "Bipolar",
         bandpass=bp if use_bp else None,
         notch=notch_freq if use_notch else None,
+        overlay_raw=overlay_raw,
         gain=gain,
-        spacing=spacing,
+        row_px=row_px,
     )
 
 
-def channel_selector(recording: Recording) -> list[str]:
-    shafts = group_by_shaft(recording.ch_names)
+def channel_selector(recording: Recording, bipolar: bool) -> tuple[list[str], bool]:
+    """Channels to plot for the chosen montage, and whether bipolar pairs must be computed from them."""
+    file_bipolar = [c for c in recording.ch_names if is_bipolar_name(c)]
+    monopolar = [c for c in recording.ch_names if not is_bipolar_name(c)]
+    if bipolar and file_bipolar:
+        pool, compute = file_bipolar, False
+    else:
+        pool, compute = (monopolar or recording.ch_names), bipolar
+    shafts = group_by_shaft(pool)
     sb = st.sidebar
     chosen_shafts = sb.multiselect("Probes / shafts", list(shafts), default=list(shafts))
     options = [ch for s in chosen_shafts for ch in shafts[s]]
-    return sb.multiselect("Channels", options, default=options)
+    label = "Contacts (bipolar pairs computed from these)" if compute else "Channels"
+    return sb.multiselect(label, options, default=options), compute
 
 
 # --------------------------------------------------------------------------- signal + plot
-def prepare_traces(recording: Recording, event: pd.Series, channels: list[str], cfg: dict):
+def prepare_traces(recording: Recording, event: pd.Series, channels: list[str], compute_bipolar: bool, cfg: dict):
+    """Return ``(times, filtered, unfiltered, names)`` for the event's context window.
+
+    ``unfiltered`` is only mean-removed, for the raw overlay and the spectral summary.
+    """
     tmin = event.onset_sec - cfg["pad"]
     tmax = event.onset_sec + event.duration_sec + cfg["pad"]
     margin = FILTER_MARGIN_SEC if (cfg["bandpass"] or cfg["notch"]) else 0.0
     times, data, names = recording.get_window(tmin - margin, tmax + margin, channels)
     data = data.astype(np.float64)
-    if cfg["bipolar"]:
+    if compute_bipolar:
         data, names, _ = to_bipolar(data, names)
+    raw = data
     if data.size and cfg["bandpass"]:
         data = bandpass(data, recording.sfreq, *cfg["bandpass"])
     if data.size and cfg["notch"]:
         data = notch(data, recording.sfreq, cfg["notch"])
     keep = (times >= tmin) & (times <= tmax)
-    return times[keep], data[:, keep], names
+    raw = raw[:, keep]
+    raw = raw - raw.mean(axis=1, keepdims=True) if raw.size else raw
+    return times[keep], data[:, keep], raw, names
 
 
 def is_event_trace(name: str, event_channels: set[str]) -> bool:
+    """Exact match, or a bipolar derivation with at least one contact in ``event_channels``."""
     if name in event_channels:
         return True
-    return "-" in name and any(part in event_channels for part in name.split("-"))
+    parts = bipolar_parts(name)
+    return parts is not None and any(p in event_channels for p in parts)
 
 
-def build_figure(times, data, names, event: pd.Series, cfg: dict) -> go.Figure:
-    offset_step = cfg["spacing"] * robust_scale(data)
+def build_figure(times, data, raw, names, event: pd.Series, cfg: dict) -> go.Figure:
+    offset_step = TRACE_SPACING_STD * robust_scale(data)
     event_channels = set(event.channels)
     offsets = -np.arange(len(names)) * offset_step
+    overlay = cfg["overlay_raw"] and (cfg["bandpass"] or cfg["notch"])
     fig = go.Figure()
-    for name, trace, off in zip(names, data, offsets):
+    for name, trace, raw_trace, off in zip(names, data, raw, offsets):
         hl = is_event_trace(name, event_channels)
+        if overlay:
+            fig.add_trace(
+                go.Scattergl(
+                    x=times,
+                    y=off + cfg["gain"] * raw_trace,
+                    customdata=raw_trace,
+                    name=name,
+                    legendgroup=name,
+                    showlegend=False,
+                    mode="lines",
+                    line=dict(width=0.8, color=RAW_OVERLAY_COLOR),
+                    hovertemplate="<b>%{fullData.name} (unfiltered)</b><br>t = %{x:.4f} s<br>"
+                    "amp = %{customdata:.2f}<extra></extra>",
+                )
+            )
         fig.add_trace(
             go.Scattergl(
                 x=times,
                 y=off + cfg["gain"] * trace,
                 customdata=trace,
                 name=name,
+                legendgroup=name,
                 mode="lines",
                 line=dict(width=1.4 if hl else 0.9, color=EVENT_COLOR if hl else TRACE_COLOR),
                 hovertemplate="<b>%{fullData.name}</b><br>t = %{x:.4f} s<br>amp = %{customdata:.2f}<extra></extra>",
@@ -185,7 +243,7 @@ def build_figure(times, data, names, event: pd.Series, cfg: dict) -> go.Figure:
         layer="below",
     )
     fig.update_layout(
-        height=max(420, 24 * len(names) + 120),
+        height=max(300, cfg["row_px"] * len(names) + 120),
         margin=dict(l=10, r=10, t=30, b=40),
         uirevision=str(event.event_id),
         hovermode="closest",
@@ -203,6 +261,30 @@ def build_figure(times, data, names, event: pd.Series, cfg: dict) -> go.Figure:
         ),
     )
     return fig
+
+
+def plot_caption(sfreq: float, raw: np.ndarray, cfg: dict, compute_bipolar: bool) -> str:
+    """Legend for colours/montage plus how much the display filters can change this window."""
+    montage = (
+        "computed adjacent-contact bipolar" if compute_bipolar
+        else "bipolar channels stored in the file" if cfg["bipolar"]
+        else "monopolar contacts"
+    )
+    text = (
+        ":red[**Red**] = channels listed for this candidate (bipolar traces are red if either contact is listed); "
+        f":orange[orange band] = candidate window. Montage: {montage}."
+    )
+    l_freq, h_freq = cfg["bandpass"] or (1.0, 70.0)
+    line = cfg["notch"] or 50
+    s = spectral_summary(raw, sfreq, line, l_freq, h_freq)
+    if np.isfinite(s["line_ratio"]):
+        noise = "none - notch has no visible effect" if s["line_ratio"] < 2 else f"{s['line_ratio']:.0f}× background"
+        text += (
+            f"  \nUnfiltered window: {line} Hz line noise: {noise} · power < {l_freq:g} Hz: "
+            f"{100 * s['frac_below_l']:.0f}% · power > {h_freq:g} Hz: {100 * s['frac_above_h']:.1f}% "
+            "(small percentages mean the corresponding filter edge barely changes the traces)."
+        )
+    return text
 
 
 # --------------------------------------------------------------------------- state / callbacks
@@ -263,7 +345,7 @@ def main() -> None:
     except Exception as exc:  # noqa: BLE001 - surface any loader error in the UI
         st.error(f"Failed to load `{info.path}`: {exc}")
         st.stop()
-    channels = channel_selector(recording)
+    channels, compute_bipolar = channel_selector(recording, cfg["bipolar"])
 
     if not cfg["reviewer"]:
         st.warning("Enter a reviewer name in the sidebar to start annotating.")
@@ -318,15 +400,16 @@ def main() -> None:
     if not channels:
         st.warning("Select at least one channel in the sidebar.")
     else:
-        times, data, names = prepare_traces(recording, ev, channels, cfg)
+        times, data, raw, names = prepare_traces(recording, ev, channels, compute_bipolar, cfg)
         if not names:
             st.warning("No bipolar pairs can be formed from the selected channels.")
         else:
             st.plotly_chart(
-                build_figure(times, data, names, ev, cfg),
+                build_figure(times, data, raw, names, ev, cfg),
                 width="stretch",
                 config={"scrollZoom": True, "displaylogo": False},
             )
+            st.caption(plot_caption(recording.sfreq, raw, cfg, compute_bipolar))
 
     # ---- annotation controls
     notes_key = f"notes_{ev.event_id}"

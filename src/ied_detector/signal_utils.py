@@ -51,18 +51,39 @@ def split_contact(name: str) -> tuple[str, int | None]:
     return (m["shaft"].strip(" -_'"), int(m["num"])) if m else (name, None)
 
 
+def bipolar_parts(name: str) -> tuple[str, str] | None:
+    """``("LA1", "LA2")`` for a pre-referenced bipolar channel name like ``"LA1-LA2"``, else ``None``."""
+    parts = name.split("-")
+    if len(parts) == 2 and all(split_contact(p)[1] is not None for p in parts):
+        return parts[0].strip(), parts[1].strip()
+    return None
+
+
+def is_bipolar_name(name: str) -> bool:
+    return bipolar_parts(name) is not None
+
+
+def shaft_of(name: str) -> str:
+    """Electrode shaft of a contact (``"LA2"`` -> ``"LA"``) or bipolar channel (``"LA1-LA2"`` -> ``"LA"``)."""
+    parts = bipolar_parts(name)
+    return split_contact(parts[0] if parts else name)[0]
+
+
 def group_by_shaft(ch_names: list[str]) -> dict[str, list[str]]:
-    """Group channels by electrode shaft/probe, preserving the original order."""
+    """Group channels (contacts and bipolar derivations) by electrode shaft, preserving the original order."""
     groups: dict[str, list[str]] = defaultdict(list)
     for ch in ch_names:
-        groups[split_contact(ch)[0]].append(ch)
+        groups[shaft_of(ch)].append(ch)
     return dict(groups)
 
 
 def bipolar_pairs(ch_names: list[str]) -> list[tuple[str, str]]:
-    """Adjacent-contact pairs per shaft (``A1-A2``, ``A2-A3``, ...), ordered by contact number."""
+    """Adjacent-contact pairs per shaft (``A1-A2``, ``A2-A3``, ...), ordered by contact number.
+
+    Channels that are already bipolar derivations are ignored.
+    """
     pairs = []
-    for shaft, chans in group_by_shaft(ch_names).items():
+    for chans in group_by_shaft([c for c in ch_names if not is_bipolar_name(c)]).values():
         numbered = sorted((n, ch) for ch in chans if (n := split_contact(ch)[1]) is not None)
         pairs.extend((a, b) for (_, a), (_, b) in zip(numbered, numbered[1:]))
     return pairs
@@ -85,3 +106,25 @@ def robust_scale(data: np.ndarray) -> float:
     mad = np.median(np.abs(data - np.median(data, axis=-1, keepdims=True)), axis=-1) * 1.4826
     scale = float(np.median(mad))
     return scale if np.isfinite(scale) and scale > 0 else 1.0
+
+
+def spectral_summary(
+    data: np.ndarray, sfreq: float, line_freq: float = 50.0, l_freq: float = 1.0, h_freq: float = 70.0
+) -> dict[str, float]:
+    """How much the display filters can change ``data``.
+
+    Returns ``line_ratio`` (PSD at ``line_freq`` / median PSD 3-10 Hz around it; ~1 means no line noise),
+    and the fraction of total power below ``l_freq`` and above ``h_freq``.
+    """
+    if data.size == 0 or data.shape[-1] < 16:
+        return {"line_ratio": float("nan"), "frac_below_l": float("nan"), "frac_above_h": float("nan")}
+    f, p = signal.welch(data, sfreq, nperseg=min(data.shape[-1], int(2 * sfreq)), axis=-1)
+    pm = p.mean(axis=0) if p.ndim > 1 else p
+    total = pm.sum() or 1.0
+    near = (np.abs(f - line_freq) > 3) & (np.abs(f - line_freq) < 10)
+    line_ratio = pm[np.argmin(np.abs(f - line_freq))] / np.median(pm[near]) if near.any() else float("nan")
+    return {
+        "line_ratio": float(line_ratio),
+        "frac_below_l": float(pm[f < l_freq].sum() / total),
+        "frac_above_h": float(pm[f > h_freq].sum() / total),
+    }
