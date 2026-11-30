@@ -1,19 +1,22 @@
 """Recording discovery and loading.
 
-Loaders are dispatched by file extension through ``LOADER_REGISTRY`` so new formats
-(e.g. EDF / BIDS via MNE) can be added by registering another ``BaseRecordingLoader``
-subclass without touching the GUI.
+Loaders are dispatched by file extension through ``LOADER_REGISTRY`` (parquet and EDF are
+built in); new formats can be added by registering another ``BaseRecordingLoader`` subclass
+without touching the GUI.
 
-Expected on-disk layout (subject folders are optional)::
+Supported on-disk layouts (searched recursively)::
 
     data/
     ├── <subject_id>/<recording_id>.parquet
-    └── <recording_id>.parquet          # subject_id falls back to the file stem
+    ├── <recording_id>.parquet                          # subject_id falls back to the file stem
+    └── <bids_root>/sub-XX/ieeg/sub-XX_..._ieeg.edf     # subject_id = "sub-XX" (BIDS entity)
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +29,7 @@ import pyarrow.parquet as pq
 
 DEFAULT_DATA_DIR = Path("data")
 SFREQ_METADATA_KEYS = ("sfreq", "sampling_rate", "fs")
+_BIDS_SUBJECT_RE = re.compile(r"^(sub-[A-Za-z0-9]+)")
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,18 @@ class ArrowRecording(Recording):
         if not channels:
             return np.empty((0, stop - start), dtype=np.float32)
         return np.vstack([col.to_numpy().astype(np.float32, copy=False) for col in sliced.columns])
+
+
+class ArrayRecording(Recording):
+    """Recording fully held in memory as a (n_channels, n_samples) array."""
+
+    def __init__(self, info: RecordingInfo, data: np.ndarray, ch_names: list[str], sfreq: float, t0: float = 0.0):
+        super().__init__(info, ch_names, sfreq, data.shape[1], t0)
+        self._data = data
+        self._index = {ch: i for i, ch in enumerate(self.ch_names)}
+
+    def _read(self, start: int, stop: int, channels: list[str]) -> np.ndarray:
+        return self._data[[self._index[ch] for ch in channels], start:stop]
 
 
 class BaseRecordingLoader(ABC):
@@ -183,34 +199,70 @@ class ParquetLoader(BaseRecordingLoader):
         )
 
 
-LOADER_REGISTRY: dict[str, type[BaseRecordingLoader]] = {ext: ParquetLoader for ext in ParquetLoader.extensions}
+@dataclass
+class EdfLoader(BaseRecordingLoader):
+    """Load EDF/EDF+ recordings (e.g. BIDS iEEG) via MNE; signals are returned in µV, fully in memory."""
+
+    extensions: ClassVar[tuple[str, ...]] = (".edf",)
+
+    exclude_channels: tuple[str, ...] = field(default_factory=tuple)
+
+    def load(self, info: RecordingInfo) -> Recording:
+        import mne
+
+        raw = mne.io.read_raw_edf(info.path, preload=True, verbose="ERROR")
+        if self.exclude_channels:
+            raw.drop_channels([ch for ch in self.exclude_channels if ch in raw.ch_names])
+        data = (raw.get_data() * 1e6).astype(np.float32)
+        return ArrayRecording(info, data, list(raw.ch_names), raw.info["sfreq"])
+
+
+LOADER_REGISTRY: dict[str, type[BaseRecordingLoader]] = {}
 
 
 def register_loader(loader_cls: type[BaseRecordingLoader]) -> None:
-    """Register a loader class for all of its extensions (e.g. a future ``EdfLoader``)."""
+    """Register a loader class for all of its extensions."""
     for ext in loader_cls.extensions:
         LOADER_REGISTRY[ext.lower()] = loader_cls
 
 
+register_loader(ParquetLoader)
+register_loader(EdfLoader)
+
+
+def _subject_id(path: Path, root: Path) -> str:
+    """BIDS ``sub-XX`` entity from the filename/path if present, else parent folder, else file stem."""
+    for part in (path.name, *reversed(path.relative_to(root).parts[:-1])):
+        if m := _BIDS_SUBJECT_RE.match(part):
+            return m.group(1)
+    return path.parent.name if path.parent != root else path.stem
+
+
 def discover_recordings(root: str | Path = DEFAULT_DATA_DIR) -> list[RecordingInfo]:
-    """Find all supported recordings under ``root`` (searched recursively)."""
+    """Find all supported recordings under ``root`` (searched recursively; ``derivatives/`` is skipped)."""
     root = Path(root).expanduser()
     if not root.is_dir():
         return []
     found = []
     for path in sorted(root.rglob("*")):
+        if "derivatives" in path.relative_to(root).parts:
+            continue
         if path.is_file() and path.suffix.lower() in LOADER_REGISTRY:
-            subject_id = path.parent.name if path.parent != root else path.stem
-            found.append(RecordingInfo(subject_id=subject_id, recording_id=path.stem, path=path))
+            found.append(RecordingInfo(subject_id=_subject_id(path, root), recording_id=path.stem, path=path))
     return found
 
 
 def load_recording(info: RecordingInfo, **loader_kwargs: Any) -> Recording:
-    """Load ``info`` with the loader registered for its extension."""
+    """Load ``info`` with the loader registered for its extension.
+
+    Keyword arguments not accepted by that loader are ignored, so format-specific options
+    (e.g. parquet ``layout``) can be passed unconditionally.
+    """
     loader_cls = LOADER_REGISTRY.get(info.path.suffix.lower())
     if loader_cls is None:
         raise ValueError(f"No loader registered for '{info.path.suffix}'")
-    return loader_cls(**loader_kwargs).load(info)
+    accepted = {f.name for f in dataclasses.fields(loader_cls)} if dataclasses.is_dataclass(loader_cls) else set()
+    return loader_cls(**{k: v for k, v in loader_kwargs.items() if k in accepted}).load(info)
 
 
 def _decode_metadata(raw: dict[bytes, bytes] | None) -> dict[str, Any]:

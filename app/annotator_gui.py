@@ -21,7 +21,7 @@ from ied_detector.data_loader import (
     generate_synthetic_recording,
     load_recording,
 )
-from ied_detector.displayer import DummyDisplayer
+from ied_detector.displayer import BidsEventsDisplayer, DummyDisplayer
 from ied_detector.signal_utils import bandpass, group_by_shaft, notch, robust_scale, to_bipolar
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +30,8 @@ EVENT_COLOR = "#d62728"
 TRACE_COLOR = "#1f2a44"
 LABEL_ICONS = {"IED": "🔴", "Non-IED": "🟢", "Uncertain": "🟡"}
 LABEL_SHORTCUTS = {"IED": "1", "Non-IED": "2", "Uncertain": "3"}
+SOURCE_EXPERT = "Expert annotations (BIDS events)"
+SOURCE_RANDOM = "Random windows (DummyDisplayer)"
 
 st.set_page_config(page_title="IED Annotator", page_icon="🧠", layout="wide")
 
@@ -42,7 +44,11 @@ def _load(path: str, mtime: float, subject_id: str, recording_id: str, loader_kw
 
 
 @st.cache_data(max_entries=16, show_spinner=False)
-def _candidates(_recording: Recording, rec_key: str, mtime: float, n: int, seed: int, window_sec: float) -> pd.DataFrame:
+def _candidates(
+    _recording: Recording, rec_key: str, mtime: float, source: str, n: int, seed: int, window_sec: float
+) -> pd.DataFrame:
+    if source == SOURCE_EXPERT:
+        return BidsEventsDisplayer(window_sec=window_sec).get_candidates(_recording)
     return DummyDisplayer(n_candidates=n, seed=seed, window_sec=window_sec).get_candidates(_recording)
 
 
@@ -50,10 +56,10 @@ def _candidates(_recording: Recording, rec_key: str, mtime: float, n: int, seed:
 def sidebar() -> dict:
     sb = st.sidebar
     sb.header("📂 Data")
-    data_dir = Path(sb.text_input("Data directory (.parquet)", str(REPO_ROOT / "data"))).expanduser()
+    data_dir = Path(sb.text_input("Data directory", str(REPO_ROOT / "data"))).expanduser()
     recordings = discover_recordings(data_dir)
 
-    with sb.expander("Parquet format", expanded=False):
+    with sb.expander("Parquet format (.parquet files only)", expanded=False):
         layout = st.selectbox("Layout", ["wide", "long"], help="wide: one column per channel; long: time/channel/value")
         time_col = st.text_input("Time column (optional)", "time")
         ch_col = st.text_input("Channel column (long layout)", "channel", disabled=layout != "long")
@@ -68,13 +74,14 @@ def sidebar() -> dict:
     )
 
     if not recordings:
-        sb.warning(f"No .parquet recordings found in `{data_dir}`.")
+        sb.warning(f"No .parquet / .edf recordings found in `{data_dir}`.")
         if sb.button("Generate synthetic sample recording", type="primary"):
             generate_synthetic_recording(data_dir / "sub-synthetic" / "synthetic-01.parquet")
             st.rerun()
         st.info(
-            "Copy recordings to `data/<subject_id>/<recording>.parquet` (wide layout with an `sfreq` metadata key "
-            "or a `time` column), or generate a synthetic sample from the sidebar."
+            "Copy a BIDS iEEG dataset (`sub-XX/ieeg/*_ieeg.edf`) or parquet recordings "
+            "(`data/<subject_id>/<recording>.parquet`, wide layout with an `sfreq` metadata key or a `time` column) "
+            "into the data directory, or generate a synthetic sample from the sidebar."
         )
         st.stop()
 
@@ -82,9 +89,13 @@ def sidebar() -> dict:
     reviewer = sb.text_input("Reviewer", getpass.getuser()).strip()
     ann_dir = Path(sb.text_input("Annotations directory", str(REPO_ROOT / "outputs" / "annotations"))).expanduser()
 
-    sb.header("🎲 Candidates (DummyDisplayer)")
-    n_cand = int(sb.number_input("Number of candidates", 1, 5000, 20))
-    seed = int(sb.number_input("Random seed", 0, 2**31 - 1, 0))
+    sb.header("🎯 Candidates")
+    sources = [SOURCE_EXPERT, SOURCE_RANDOM] if BidsEventsDisplayer.is_available(info.path) else [SOURCE_RANDOM]
+    source = sb.radio("Candidate source", sources)
+    n_cand, seed = 0, 0
+    if source == SOURCE_RANDOM:
+        n_cand = int(sb.number_input("Number of candidates", 1, 5000, 20))
+        seed = int(sb.number_input("Random seed", 0, 2**31 - 1, 0))
     win = float(sb.number_input("Candidate window (s)", 0.05, 10.0, 0.3, step=0.05))
 
     sb.header("📈 Display")
@@ -103,6 +114,7 @@ def sidebar() -> dict:
         loader_kwargs=loader_kwargs,
         reviewer=reviewer,
         ann_dir=ann_dir,
+        source=source,
         n_cand=n_cand,
         seed=seed,
         win=win,
@@ -257,8 +269,11 @@ def main() -> None:
         st.warning("Enter a reviewer name in the sidebar to start annotating.")
         st.stop()
 
-    cands = _candidates(recording, info.key, mtime, cfg["n_cand"], cfg["seed"], cfg["win"])
+    cands = _candidates(recording, info.key, mtime, cfg["source"], cfg["n_cand"], cfg["seed"], cfg["win"])
     n = len(cands)
+    if n == 0:
+        st.info("This recording has no candidate events for the selected source.")
+        st.stop()
     store_key = (str(cfg["ann_dir"]), recording.subject_id, recording.recording_id)
     if st.session_state.get("store_key") != store_key:
         st.session_state.store = AnnotationStore(recording.subject_id, recording.recording_id, cfg["ann_dir"])
@@ -267,7 +282,7 @@ def main() -> None:
     reviewer = cfg["reviewer"]
     done = labelled_ids(store, reviewer)
 
-    ctx = (store_key, reviewer, cfg["n_cand"], cfg["seed"], cfg["win"])
+    ctx = (store_key, reviewer, cfg["source"], cfg["n_cand"], cfg["seed"], cfg["win"])
     if st.session_state.get("ctx") != ctx:
         st.session_state.ctx = ctx
         first = next_unlabelled(cands, done, -1)
@@ -293,9 +308,11 @@ def main() -> None:
     m[0].metric("Event", f"{idx + 1} / {n}")
     m[1].metric("Onset (s)", f"{ev.onset_sec:.3f}")
     m[2].metric("Duration (s)", f"{ev.duration_sec:.3f}")
-    m[3].metric("Channels", ", ".join(ev.channels))
+    m[3].metric("Channels", ", ".join(ev.channels) or "—")
     m[4].metric("Confidence", f"{ev.confidence_score:.2f}")
     m[5].metric("Your label", f"{LABEL_ICONS[current]} {current}" if current else "—")
+    if ev.description:
+        st.caption(f"Source annotation: **{ev.description}**")
 
     # ---- plot
     if not channels:

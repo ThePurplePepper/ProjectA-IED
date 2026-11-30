@@ -136,7 +136,12 @@ A Streamlit app for reviewing candidate IED events and saving human labels.
 
     uv run streamlit run app/annotator_gui.py
 
-* **Data:** put recordings under `data/<subject_id>/<recording>.parquet` (or point the sidebar to any directory). Default format is *wide* (one column per channel) with an `sfreq` parquet metadata key or a `time` column; a *long* (`time`/`channel`/`value`) layout can be selected in the sidebar. If no data is found, the sidebar offers to generate a synthetic sample recording.
-* **Candidates:** currently produced by `DummyDisplayer` (random windows). New detectors subclass `ied_detector.displayer.BaseEventDisplayer`.
+* **Data:** the app scans the data directory (default `<repo>/data`, changeable in the sidebar) recursively for:
+  * **BIDS iEEG EDF** – e.g. `data/ieeg_ieds_bids/sub-01/ieeg/sub-01_task-sleep_ieeg.edf` (loaded with MNE, shown in µV; `subject_id` = `sub-XX`; `derivatives/` is skipped).
+  * **Parquet** – `data/<subject_id>/<recording>.parquet`, *wide* by default (one column per channel, with an `sfreq` metadata key or a `time` column); *long* (`time`/`channel`/`value`) can be selected in the sidebar.
+  * If nothing is found, the sidebar offers to generate a synthetic sample recording.
+* **Candidates:** choose the source in the sidebar:
+  * *Expert annotations (BIDS events)* – marks from `<rec>_events.tsv`, with channels from `derivatives/<rec>_events_interpretation.tsv`; each mark becomes a window centred on it.
+  * *Random windows* – `DummyDisplayer`. New detectors subclass `ied_detector.displayer.BaseEventDisplayer`.
 * **Shortcuts:** `1` IED · `2` Non-IED · `3` Uncertain (auto-advance) · `←` / `→` previous / next.
 * **Output:** labels are written atomically on every action to `outputs/annotations/<subject_id>/<recording>_annotations.tsv`; reopening the app resumes from the first unlabelled event.
