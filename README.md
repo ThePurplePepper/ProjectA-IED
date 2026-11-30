@@ -104,3 +104,15 @@ To work locally on a personal machine (e.g., for UI/labeling tool development or
 #### 4. Data & Git Hygiene
 * Keep all EEG/sEEG data files inside a local `data/` folder (already excluded by `.gitignore`) — never commit raw recordings or model checkpoints (`.pt`, `.ckpt`) to Git.
 * Commit and push code changes from your local machine, then run `git pull origin main` in your remote cluster repo (`repo_yoav` / `repo_yuval`) to sync.
+---
+
+## IED Annotation GUI
+
+A Streamlit app for reviewing candidate IED events and saving human labels.
+
+    uv run streamlit run app/annotator_gui.py
+
+* **Data:** put recordings under `data/<subject_id>/<recording>.parquet` (or point the sidebar to any directory). Default format is *wide* (one column per channel) with an `sfreq` parquet metadata key or a `time` column; a *long* (`time`/`channel`/`value`) layout can be selected in the sidebar. If no data is found, the sidebar offers to generate a synthetic sample recording.
+* **Candidates:** currently produced by `DummyDisplayer` (random windows). New detectors subclass `ied_detector.displayer.BaseEventDisplayer`.
+* **Shortcuts:** `1` IED · `2` Non-IED · `3` Uncertain (auto-advance) · `←` / `→` previous / next.
+* **Output:** labels are written atomically on every action to `outputs/annotations/<subject_id>/<recording>_annotations.tsv`; reopening the app resumes from the first unlabelled event.
