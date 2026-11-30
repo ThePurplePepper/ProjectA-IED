@@ -51,13 +51,21 @@ If connecting to the cluster for the first time, link your shell to the shared M
        export UV_CACHE_DIR=/ugproj/SIPL-prj11074/.uv_cache
 
 #### Adding a New Python Dependency (Remote)
-Because `ied_env` is shared, installing a package once makes it immediately available to both team members on the cluster. To keep local environments in sync:
+Because `ied_env` is shared, installing a package once makes it immediately available to both `repo_yoav` and `repo_yuval` on the cluster. To keep dependency declarations in sync:
 1. Install the package into `ied_env`:
 
        export UV_CACHE_DIR=/ugproj/SIPL-prj11074/.uv_cache
        uv pip install <package-name>
 
-2. Add `<package-name>` to the `dependencies` list in `pyproject.toml`, then commit and push to Git.
+2. Manually add `<package-name>` to the `dependencies` list in `pyproject.toml`, then commit and push that change to Git. `uv.lock` will update the next time `uv lock` or `uv sync` is run locally.
+
+#### Syncing Dependencies Added Locally
+When a teammate pushes dependency updates to `pyproject.toml`, pull the changes into your cluster repo and install the project in the shared environment once:
+
+    cd /ugproj/SIPL-prj11074/repo_yoav   # or repo_yuval
+    git pull origin main
+    conda activate ied_env
+    uv pip install --no-build-isolation -e .
 
 #### Updating Production (`repo_main`) Before Slurm Jobs
 Always submit heavy training jobs from `repo_main` after merging tested code into `main`:
@@ -85,7 +93,23 @@ To work locally on a personal machine (e.g., for UI/labeling tool development or
     cd ProjectA-IED
     uv sync
 
-`uv sync` automatically creates a local `.venv` with Python 3.11, installs all dependencies listed in `pyproject.toml`, and installs `ied_detector` in editable mode.
+`uv sync` automatically creates a local `.venv` with Python 3.11, reads both `pyproject.toml` and the tracked `uv.lock`, installs the locked dependency versions, and installs `ied_detector` in editable mode. This keeps package versions identical across machines. Use `uv sync --frozen` to strictly enforce `uv.lock` without updating it.
+
+#### Adding a New Python Dependency (Local)
+1. Add and install the dependency:
+
+       uv add <package-name>
+
+   This automatically updates both `pyproject.toml` and `uv.lock` and installs the package into `.venv`.
+
+2. Commit and push both `pyproject.toml` and `uv.lock` to Git.
+
+3. The other teammate should pull the changes and sync their environment:
+
+       git pull origin main
+       uv sync
+
+   On the remote cluster, pull the changes in `repo_yoav` / `repo_yuval` and run `uv pip install --no-build-isolation -e .` inside `(ied_env)` instead.
 
 #### 3. Activate the Environment / Run Code
 * **IDE (PyCharm / VS Code):** Open the `ProjectA-IED` folder; the IDE will automatically detect `.venv` as the project interpreter.
@@ -104,3 +128,20 @@ To work locally on a personal machine (e.g., for UI/labeling tool development or
 #### 4. Data & Git Hygiene
 * Keep all EEG/sEEG data files inside a local `data/` folder (already excluded by `.gitignore`) — never commit raw recordings or model checkpoints (`.pt`, `.ckpt`) to Git.
 * Commit and push code changes from your local machine, then run `git pull origin main` in your remote cluster repo (`repo_yoav` / `repo_yuval`) to sync.
+---
+
+## IED Annotation GUI
+
+A Streamlit app for reviewing candidate IED events and saving human labels.
+
+    uv run streamlit run app/annotator_gui.py
+
+* **Data:** the app scans the data directory (default `<repo>/data`, changeable in the sidebar) recursively for:
+  * **BIDS iEEG EDF** – e.g. `data/ieeg_ieds_bids/sub-01/ieeg/sub-01_task-sleep_ieeg.edf` (loaded with MNE, shown in µV; `subject_id` = `sub-XX`; `derivatives/` is skipped).
+  * **Parquet** – `data/<subject_id>/<recording>.parquet`, *wide* by default (one column per channel, with an `sfreq` metadata key or a `time` column); *long* (`time`/`channel`/`value`) can be selected in the sidebar.
+  * If nothing is found, the sidebar offers to generate a synthetic sample recording.
+* **Candidates:** choose the source in the sidebar:
+  * *Expert annotations (BIDS events)* – marks from `<rec>_events.tsv`, with channels from `derivatives/<rec>_events_interpretation.tsv`; each mark becomes a window centred on it.
+  * *Random windows* – `DummyDisplayer`. New detectors subclass `ied_detector.displayer.BaseEventDisplayer`.
+* **Shortcuts:** `1` IED · `2` Non-IED · `3` Uncertain (auto-advance) · `←` / `→` previous / next.
+* **Output:** labels are written atomically on every action to `outputs/annotations/<subject_id>/<recording>_annotations.tsv`; reopening the app resumes from the first unlabelled event.
