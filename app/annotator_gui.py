@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from brain_view import TEMPLATE_NOTE, brain_figure, cortex_traces, electrode_traces, subcortical_traces
 
 from ied_detector.annotation_store import LABELS, AnnotationStore
 from ied_detector.data_loader import (
@@ -24,16 +25,36 @@ from ied_detector.data_loader import (
 from ied_detector.displayer import BidsEventsDisplayer, DummyDisplayer
 from ied_detector.signal_utils import (
     bandpass,
+    bipolar_pairs,
     bipolar_parts,
     group_by_shaft,
     is_bipolar_name,
     notch,
     robust_scale,
+    shaft_of,
     spectral_summary,
     to_bipolar,
 )
+from ied_detector.spatial import (
+    BrainAssets,
+    assign_regions,
+    channel_positions,
+    filter_channels_spatially,
+    find_electrodes_file,
+    hemisphere_of,
+    load_brain_assets,
+    load_electrodes,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+BRAIN_ASSET_DIR = REPO_ROOT / ".cache" / "brain_assets"
+HEMI_CHOICES = {"Both": None, "Left": ["L"], "Right": ["R"]}
+SPATIAL_HELP = (
+    "Intersected with **Probes / shafts**: a channel is listed only if its shaft is selected AND it matches "
+    "the hemisphere/region filters. Channels without electrode coordinates are excluded while a spatial filter "
+    "is active. Regions: Harvard-Oxford atlas (MNI152); contacts outside grey matter take the nearest region "
+    "within 5 mm. Bipolar channels match a region if either contact lies in it."
+)
 FILTER_MARGIN_SEC = 1.0
 EVENT_COLOR = "#d62728"
 TRACE_COLOR = "#1f2a44"
@@ -61,6 +82,53 @@ def _candidates(
     if source == SOURCE_EXPERT:
         return BidsEventsDisplayer(window_sec=window_sec).get_candidates(_recording)
     return DummyDisplayer(n_candidates=n, seed=seed, window_sec=window_sec).get_candidates(_recording)
+
+
+@st.cache_resource(show_spinner="Preparing template brain (first run downloads ~30 MB of atlases)…")
+def _brain_assets_cached() -> BrainAssets:
+    return load_brain_assets(BRAIN_ASSET_DIR)
+
+
+def brain_assets() -> BrainAssets | None:
+    """Template brain + atlases, or ``None`` (error kept in session state so failures don't retry every rerun)."""
+    if st.session_state.get("brain_assets_error"):
+        return None
+    try:
+        return _brain_assets_cached()
+    except Exception as exc:  # noqa: BLE001 - network / parsing errors must not break annotation
+        st.session_state.brain_assets_error = f"{type(exc).__name__}: {exc}"
+        return None
+
+
+@st.cache_data(max_entries=16, show_spinner=False)
+def _electrodes(path: str, tsv_mtime: float, atlas_ok: bool) -> pd.DataFrame | None:
+    """Contacts with coordinates and atlas regions (one lookup per recording, not per rerun)."""
+    df = load_electrodes(path)
+    if df is None:
+        return None
+    if atlas_ok:
+        out = assign_regions(df, _brain_assets_cached())
+    else:
+        out = df.assign(shaft=[shaft_of(n) for n in df["name"]], hemisphere=hemisphere_of(df["x"].to_numpy()),
+                        region="Unknown (atlas unavailable)", region_dist_mm=np.nan)
+    out.attrs = {**df.attrs, "cache_key": (path, tsv_mtime, atlas_ok)}
+    return out
+
+
+@st.cache_data(max_entries=64, show_spinner=False)
+def _positions(_electrodes_df: pd.DataFrame, electrodes_key: tuple, channels: tuple[str, ...]) -> pd.DataFrame:
+    return channel_positions(list(channels), _electrodes_df)
+
+
+def positions_for(electrodes: pd.DataFrame, channels: list[str]) -> pd.DataFrame:
+    return _positions(electrodes, electrodes.attrs["cache_key"], tuple(channels))
+
+
+@st.cache_resource(max_entries=8, show_spinner=False)
+def _static_brain(hemis: tuple[str, ...], subcortical: bool, opacity: float) -> list:
+    assets = _brain_assets_cached()
+    traces = [t for h in hemis for t in cortex_traces(assets, h, opacity)]
+    return traces + (subcortical_traces(assets, opacity) if subcortical else [])
 
 
 # --------------------------------------------------------------------------- sidebar
@@ -151,20 +219,49 @@ def sidebar() -> dict:
     )
 
 
-def channel_selector(recording: Recording, bipolar: bool) -> tuple[list[str], bool]:
-    """Channels to plot for the chosen montage, and whether bipolar pairs must be computed from them."""
+def montage_pool(recording: Recording, bipolar: bool) -> tuple[list[str], bool]:
+    """Channels offered for the montage, and whether bipolar pairs must be computed from them."""
     file_bipolar = [c for c in recording.ch_names if is_bipolar_name(c)]
     monopolar = [c for c in recording.ch_names if not is_bipolar_name(c)]
     if bipolar and file_bipolar:
-        pool, compute = file_bipolar, False
-    else:
-        pool, compute = (monopolar or recording.ch_names), bipolar
+        return file_bipolar, False
+    return (monopolar or recording.ch_names), bipolar
+
+
+def spatial_filter(positions: pd.DataFrame | None) -> set[str] | None:
+    """Sidebar hemisphere / atlas-region filter; returns the allowed channels, or ``None`` when inactive."""
+    sb = st.sidebar
+    if positions is None or positions.empty:
+        sb.radio("Hemisphere", list(HEMI_CHOICES), horizontal=True, disabled=True,
+                 help="Spatial filters need electrode coordinates, which this recording does not have.")
+        sb.multiselect("Atlas regions", [], disabled=True, placeholder="No electrode coordinates")
+        return None
+    hemi = sb.radio("Hemisphere", list(HEMI_CHOICES), horizontal=True, help=SPATIAL_HELP)
+    counts = pd.Series([r for rs in positions["regions"] for r in dict.fromkeys(rs)]).value_counts()
+    regions = sb.multiselect(
+        "Atlas regions",
+        sorted(counts.index),
+        placeholder="All regions",
+        format_func=lambda r: f"{r} ({counts[r]})",
+        help=SPATIAL_HELP,
+    )
+    if HEMI_CHOICES[hemi] is None and not regions:
+        return None
+    return set(filter_channels_spatially(positions, HEMI_CHOICES[hemi], regions))
+
+
+def channel_selector(pool: list[str], compute: bool, positions: pd.DataFrame | None) -> list[str]:
+    """Shaft + spatial (intersection) + per-channel selection of the montage's channels."""
     shafts = group_by_shaft(pool)
     sb = st.sidebar
-    chosen_shafts = sb.multiselect("Probes / shafts", list(shafts), default=list(shafts))
-    options = [ch for s in chosen_shafts for ch in shafts[s]]
+    chosen_shafts = sb.multiselect(
+        "Probes / shafts", list(shafts), default=list(shafts),
+        help="Combined with the hemisphere / region filters below as an intersection.",
+    )
+    allowed = spatial_filter(positions)
+    options = [ch for s in chosen_shafts for ch in shafts[s] if allowed is None or ch in allowed]
     label = "Contacts (bipolar pairs computed from these)" if compute else "Channels"
-    return sb.multiselect(label, options, default=options), compute
+    return sb.multiselect(label, options, default=options)
 
 
 # --------------------------------------------------------------------------- signal + plot
@@ -287,6 +384,73 @@ def plot_caption(sfreq: float, raw: np.ndarray, cfg: dict, compute_bipolar: bool
     return text
 
 
+def render_traces(recording: Recording, ev: pd.Series, channels: list[str], compute_bipolar: bool, cfg: dict) -> None:
+    if not channels:
+        st.warning("Select at least one channel in the sidebar.")
+        return
+    times, data, raw, names = prepare_traces(recording, ev, channels, compute_bipolar, cfg)
+    if not names:
+        st.warning("No bipolar pairs can be formed from the selected channels.")
+        return
+    st.plotly_chart(
+        build_figure(times, data, raw, names, ev, cfg),
+        width="stretch",
+        config={"scrollZoom": True, "displaylogo": False},
+    )
+    st.caption(plot_caption(recording.sfreq, raw, cfg, compute_bipolar))
+
+
+def displayed_names(channels: list[str], compute_bipolar: bool) -> list[str]:
+    """Trace names the viewer shows for ``channels`` (same rule as ``prepare_traces``)."""
+    return [f"{a}-{b}" for a, b in bipolar_pairs(channels)] if compute_bipolar else list(channels)
+
+
+def render_brain(info: RecordingInfo, electrodes: pd.DataFrame | None, pool: list[str], channels: list[str],
+                 compute_bipolar: bool, ev: pd.Series) -> None:
+    """3D template brain with the recording's contacts (when coordinates exist)."""
+    if brain_assets() is None:
+        st.warning(f"3D brain unavailable (could not fetch / build template assets): "
+                   f"{st.session_state.brain_assets_error}. Traces and labelling keep working.")
+        if st.button("Retry loading the 3D brain"):
+            del st.session_state["brain_assets_error"]
+            st.rerun()
+        return
+    c = st.columns([1, 1, 1.4, 2])
+    hemis = tuple(h for h, on in (("L", c[0].toggle("Left cortex", True, key="brain_lh")),
+                                   ("R", c[1].toggle("Right cortex", True, key="brain_rh"))) if on)
+    sub = c[2].toggle("Hippocampus & amygdala", True, key="brain_sub")
+    opacity = c[3].slider("Cortex opacity", 0.05, 1.0, 0.15, 0.05, key="brain_opacity")
+    static = _static_brain(hemis, sub, opacity)
+
+    elec, missing = [], []
+    if electrodes is None:
+        st.info("This recording has no electrode coordinates (no BIDS `*_electrodes.tsv` or sidecar), so the 3D "
+                "view shows the labelled template brain only and is not linked to channel filtering.")
+    else:
+        names = displayed_names(pool, compute_bipolar)
+        positions = positions_for(electrodes, names)
+        missing = [n for n in names if n not in set(positions["channel"])]
+        visible = set(displayed_names(channels, compute_bipolar))
+        elec = electrode_traces(positions, electrodes, visible, set(ev.channels), is_event_trace)
+    st.plotly_chart(brain_figure(static, elec, uirevision=info.key), width="stretch",
+                    config={"displaylogo": False}, key="brain3d")
+
+    text = f"Cortex: Destrieux regions on the {TEMPLATE_NOTE}. Hover for region names; legend items toggle regions."
+    if electrodes is not None:
+        system = electrodes.attrs.get("coordinate_system", "unknown")
+        text = (
+            f":red[**Red**, labelled] = channels listed for this candidate · opaque = shown in the trace viewer · "
+            f"faded = filtered out (faded red = candidate channel filtered out). Bipolar channels sit at the "
+            f"midpoint of their contacts. Contacts: `{system}` "
+            "coordinates, regions from Harvard-Oxford (MNI152).  \n" + text
+        )
+        if "MNI" not in system.upper():
+            st.warning(f"Electrode coordinate system is `{system}`, not MNI: positions and regions may be wrong.")
+    if missing:
+        text += f"  \nNo coordinates for (not drawn): {', '.join(missing)}."
+    st.caption(text)
+
+
 # --------------------------------------------------------------------------- state / callbacks
 def labelled_ids(store: AnnotationStore, reviewer: str) -> dict[str, str]:
     df = store.for_reviewer(reviewer)
@@ -345,7 +509,11 @@ def main() -> None:
     except Exception as exc:  # noqa: BLE001 - surface any loader error in the UI
         st.error(f"Failed to load `{info.path}`: {exc}")
         st.stop()
-    channels, compute_bipolar = channel_selector(recording, cfg["bipolar"])
+    pool, compute_bipolar = montage_pool(recording, cfg["bipolar"])
+    tsv = find_electrodes_file(info.path)
+    electrodes = _electrodes(str(info.path), tsv.stat().st_mtime, brain_assets() is not None) if tsv else None
+    positions = None if electrodes is None else positions_for(electrodes, pool)
+    channels = channel_selector(pool, compute_bipolar, positions)
 
     if not cfg["reviewer"]:
         st.warning("Enter a reviewer name in the sidebar to start annotating.")
@@ -396,20 +564,14 @@ def main() -> None:
     if ev.description:
         st.caption(f"Source annotation: **{ev.description}**")
 
-    # ---- plot
-    if not channels:
-        st.warning("Select at least one channel in the sidebar.")
-    else:
-        times, data, raw, names = prepare_traces(recording, ev, channels, compute_bipolar, cfg)
-        if not names:
-            st.warning("No bipolar pairs can be formed from the selected channels.")
-        else:
-            st.plotly_chart(
-                build_figure(times, data, raw, names, ev, cfg),
-                width="stretch",
-                config={"scrollZoom": True, "displaylogo": False},
-            )
-            st.caption(plot_caption(recording.sfreq, raw, cfg, compute_bipolar))
+    # ---- plot (only the open tab is rendered, so the 3D view costs nothing while reviewing traces)
+    tab_traces, tab_brain = st.tabs(["📈 Traces", "🧠 3D brain"], key="view_tab", on_change="rerun")
+    if tab_traces.open:
+        with tab_traces:
+            render_traces(recording, ev, channels, compute_bipolar, cfg)
+    if tab_brain.open:
+        with tab_brain:
+            render_brain(info, electrodes, pool, channels, compute_bipolar, ev)
 
     # ---- annotation controls
     notes_key = f"notes_{ev.event_id}"

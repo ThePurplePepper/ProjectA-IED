@@ -9,3 +9,4 @@ data/
 outputs/
 *.ckpt
 *.pt
+.cache/
