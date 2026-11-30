@@ -15,6 +15,9 @@ dependencies = [
     "matplotlib",
     "jupyter",
     "ipykernel",
+    "streamlit>=1.67.0",
+    "plotly>=7.2.0",
+    "pyarrow>=26.0.1",
 ]
 
 [build-system]
