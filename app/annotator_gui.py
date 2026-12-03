@@ -483,6 +483,159 @@ def _confidence_style(score: float) -> tuple[str, str, str, str]:
     return "#f1f5f9", "#64748b", "#334155", "Low"
 
 
+def _tier_icon(score: float) -> str:
+    s = float(score)
+    if s >= 0.80:
+        return "🔴 Very High"
+    if s >= 0.70:
+        return "🟠 High"
+    if s >= 0.60:
+        return "🟡 Moderate"
+    return "⚪ Low"
+
+
+def _style_confidence_cell(val: float) -> str:
+    bg, border, fg, _ = _confidence_style(val)
+    return f"background-color: {bg}; color: {fg}; font-weight: 700; border-left: 3px solid {border};"
+
+
+def render_expert_confidence_overview(cands: pd.DataFrame, current_idx: int) -> None:
+    """Visual montage + color-coded table of detector confidence across all expert-annotated events."""
+    if cands.empty:
+        return
+    scores = cands["confidence_score"].to_numpy(dtype=np.float64)
+    n = len(scores)
+    med = float(np.median(scores))
+    mn = float(np.min(scores))
+    n_60 = int((scores >= 0.60).sum())
+    n_70 = int((scores >= 0.70).sum())
+    n_80 = int((scores >= 0.80).sum())
+
+    with st.expander(
+        f"📊 Detector Confidence Overview — all {n} expert events (median {med:.2f} · min {mn:.2f})",
+        expanded=True,
+    ):
+        k = st.columns(5)
+        k[0].metric("Median conf", f"{med:.2f}")
+        k[1].metric("Min conf", f"{mn:.2f}")
+        k[2].metric("≥ 0.60 (High Rec)", f"{100 * n_60 / n:.0f}%", f"{n_60}/{n}", delta_color="off")
+        k[3].metric("≥ 0.70 (Balanced)", f"{100 * n_70 / n:.0f}%", f"{n_70}/{n}", delta_color="off")
+        k[4].metric("≥ 0.80 (Strict)", f"{100 * n_80 / n:.0f}%", f"{n_80}/{n}", delta_color="off")
+
+        # Color-coded per-event confidence bar chart
+        bar_colors = [_confidence_style(s)[1] for s in scores]
+        bar_line_widths = [2.5 if i == current_idx else 0.0 for i in range(n)]
+        fig = go.Figure(
+            go.Bar(
+                x=[f"#{i + 1}" for i in range(n)],
+                y=scores,
+                marker=dict(color=bar_colors, line=dict(color="#0f172a", width=bar_line_widths)),
+                customdata=np.column_stack(
+                    [
+                        cands["onset_sec"].to_numpy(),
+                        [_format_channels_short(c, 4) for c in cands["channels"]],
+                        cands.get("n_channels", pd.Series([0] * n)).to_numpy(),
+                    ]
+                ),
+                hovertemplate=(
+                    "<b>Event %{x}</b> (t = %{customdata[0]:.2f}s)<br>"
+                    "<b>Confidence: %{y:.2f}</b><br>"
+                    "Expert ch: %{customdata[1]} · Det. ch: %{customdata[2]}<extra></extra>"
+                ),
+            )
+        )
+        for thr, label, color in (
+            (0.60, "0.60 High Rec", "#ca8a04"),
+            (0.70, "0.70 Balanced", "#ea580c"),
+            (0.80, "0.80 Strict", "#dc2626"),
+        ):
+            fig.add_hline(y=thr, line_dash="dot", line_color=color, line_width=1.2)
+            fig.add_annotation(
+                x=1.01,
+                xref="paper",
+                y=thr,
+                yref="y",
+                text=label,
+                showarrow=False,
+                xanchor="left",
+                font=dict(size=10, color=color),
+                bgcolor="rgba(255,255,255,0.9)",
+            )
+        fig.update_layout(
+            height=225,
+            margin=dict(l=10, r=92, t=14, b=32),
+            yaxis=dict(title="Confidence", range=[0.0, 1.05], showgrid=True, gridcolor="#eee"),
+            xaxis=dict(title="Expert Event #"),
+            plot_bgcolor="white",
+            showlegend=False,
+        )
+        st.plotly_chart(fig, width="stretch", config={"displaylogo": False}, key="expert_conf_chart")
+
+        sort_mode = st.radio(
+            "Table order",
+            ["Lowest confidence first (hardest true IEDs)", "Chronological (#1 → #N)"],
+            horizontal=True,
+            key="expert_overview_sort",
+        )
+
+        tbl = pd.DataFrame(
+            {
+                "_orig_idx": np.arange(n),
+                "#": np.arange(1, n + 1),
+                "Onset (s)": np.round(cands["onset_sec"].to_numpy(dtype=np.float64), 2),
+                "Confidence": np.round(scores, 2),
+                "Tier": [_tier_icon(s) for s in scores],
+                "Det. ch": cands["n_channels"].to_numpy(dtype=int) if "n_channels" in cands.columns else 0,
+                "WAV": np.round(cands["sign_wavelet"].to_numpy(dtype=np.float64), 2) if "sign_wavelet" in cands.columns else np.nan,
+                "TKEO": np.round(cands["sign_tkeo"].to_numpy(dtype=np.float64), 2) if "sign_tkeo" in cands.columns else np.nan,
+                "AMP": np.round(cands["sign_amp_slope"].to_numpy(dtype=np.float64), 2) if "sign_amp_slope" in cands.columns else np.nan,
+                "LOGHF": np.round(cands["sign_broadband"].to_numpy(dtype=np.float64), 2) if "sign_broadband" in cands.columns else np.nan,
+                "TRNS": np.round(cands["sign_transient"].to_numpy(dtype=np.float64), 2) if "sign_transient" in cands.columns else np.nan,
+                "Expert channels": [_format_channels_short(c, 4) for c in cands["channels"]],
+                "Expert label": cands["source_description"].astype(str) if "source_description" in cands.columns else "",
+            }
+        )
+        if sort_mode.startswith("Lowest"):
+            tbl = tbl.sort_values(["Confidence", "Onset (s)"], kind="stable").reset_index(drop=True)
+
+        orig_indices = tbl["_orig_idx"].to_numpy(dtype=int)
+        display_df = tbl.drop(columns=["_orig_idx"])
+        styled = (
+            display_df.style
+            .map(_style_confidence_cell, subset=["Confidence"])
+            .format(
+                {
+                    "Onset (s)": "{:.2f}",
+                    "Confidence": "{:.2f}",
+                    "WAV": "{:.2f}",
+                    "TKEO": "{:.2f}",
+                    "AMP": "{:.2f}",
+                    "LOGHF": "{:.2f}",
+                    "TRNS": "{:.2f}",
+                },
+                na_rep="—",
+            )
+        )
+        st.caption("Select any row's left checkbox to jump straight to that expert event in the trace viewer:")
+        sel = st.dataframe(
+            styled,
+            width="stretch",
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="expert_conf_table",
+        )
+        selected_rows = sel.selection.rows if sel and sel.selection else []
+        if selected_rows:
+            chosen_orig = int(orig_indices[selected_rows[0]])
+            sig = (sort_mode, chosen_orig)
+            if st.session_state.get("last_overview_sel") != sig:
+                st.session_state.last_overview_sel = sig
+                st.session_state.pinned_event = None
+                st.session_state.idx = chosen_orig
+                st.rerun()
+
+
 def render_sticky_bar(info: RecordingInfo, ev: pd.Series, pos_text: str, current_label: str | None) -> None:
     """Sticky top bar showing patient (top-left) and color-coded confidence (top-right) while scrolling."""
     bg, border, fg, tier = _confidence_style(ev.confidence_score)
@@ -1432,6 +1585,9 @@ def main() -> None:
         args=(cands, extra_by_id),
         format_func=lambda eid: jump_labels.get(eid, eid),
     )
+
+    if cfg["source"] == SOURCE_EXPERT:
+        render_expert_confidence_overview(cands, idx)
 
     df = store.df
     with st.expander(f"Annotations for this recording ({len(df)})", expanded=False):
