@@ -5,6 +5,7 @@ from ied_detector.data_loader import (
     ArrayRecording,
     BaseRecordingLoader,
     EdfLoader,
+    ParquetFileRecording,
     ParquetLoader,
     Recording,
     RecordingInfo,
@@ -13,7 +14,21 @@ from ied_detector.data_loader import (
     load_recording,
     register_loader,
 )
-from ied_detector.displayer import CANDIDATE_COLUMNS, BaseEventDisplayer, BidsEventsDisplayer, DummyDisplayer
+from ied_detector.detector import (
+    SIGN_LABELS,
+    SIGN_NAMES,
+    DetectorConfig,
+    rescore_candidates,
+    scan_chunk,
+    scan_range,
+)
+from ied_detector.displayer import (
+    CANDIDATE_COLUMNS,
+    BaseEventDisplayer,
+    BidsEventsDisplayer,
+    DummyDisplayer,
+    SuspectedIEDDisplayer,
+)
 from ied_detector.spatial import (
     BrainAssets,
     assign_regions,
@@ -27,17 +42,22 @@ from ied_detector.spatial import (
 __all__ = [
     "LABELS",
     "CANDIDATE_COLUMNS",
+    "SIGN_LABELS",
+    "SIGN_NAMES",
     "AnnotationStore",
     "ArrayRecording",
     "BaseEventDisplayer",
     "BaseRecordingLoader",
     "BidsEventsDisplayer",
     "BrainAssets",
+    "DetectorConfig",
     "DummyDisplayer",
     "EdfLoader",
+    "ParquetFileRecording",
     "ParquetLoader",
     "Recording",
     "RecordingInfo",
+    "SuspectedIEDDisplayer",
     "assign_regions",
     "channel_positions",
     "discover_recordings",
@@ -48,4 +68,7 @@ __all__ = [
     "load_electrodes",
     "load_recording",
     "register_loader",
+    "rescore_candidates",
+    "scan_chunk",
+    "scan_range",
 ]

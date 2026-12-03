@@ -18,6 +18,7 @@ import dataclasses
 import json
 import re
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -29,6 +30,14 @@ import pyarrow.parquet as pq
 
 DEFAULT_DATA_DIR = Path("data")
 SFREQ_METADATA_KEYS = ("sfreq", "sampling_rate", "fs")
+DEFAULT_EXCLUDE_COLUMNS = (
+    "sample_index",
+    "absolute_timestamp_utc",
+    "absolute_timestamp",
+    "timestamp",
+    "index",
+)
+_AUX_CHANNEL_RE = re.compile(r"^(DC\d*|TRIG(?:GER)?\d*|STATUS|MARKER|EVENT|SYNC\d*)$", re.IGNORECASE)
 _BIDS_SUBJECT_RE = re.compile(r"^(sub-[A-Za-z0-9]+)")
 
 
@@ -48,12 +57,21 @@ class RecordingInfo:
 class Recording(ABC):
     """Multi-channel recording with random access to time windows."""
 
-    def __init__(self, info: RecordingInfo, ch_names: list[str], sfreq: float, n_samples: int, t0: float = 0.0):
+    def __init__(
+        self,
+        info: RecordingInfo,
+        ch_names: list[str],
+        sfreq: float,
+        n_samples: int,
+        t0: float = 0.0,
+        line_freq: float | None = None,
+    ):
         self.info = info
         self.ch_names = list(ch_names)
         self.sfreq = float(sfreq)
         self.n_samples = int(n_samples)
         self.t0 = float(t0)
+        self.line_freq = float(line_freq) if line_freq is not None else None
 
     @property
     def subject_id(self) -> str:
@@ -103,11 +121,89 @@ class ArrowRecording(Recording):
         return np.vstack([col.to_numpy().astype(np.float32, copy=False) for col in sliced.columns])
 
 
+class ParquetFileRecording(Recording):
+    """Streaming wide parquet recording that reads only intersecting row groups on demand.
+
+    Avoids decompressing multi-gigabyte multi-hour recordings into memory when opening the file.
+    """
+
+    def __init__(
+        self,
+        info: RecordingInfo,
+        path: Path,
+        ch_names: list[str],
+        sfreq: float,
+        n_samples: int,
+        t0: float = 0.0,
+        line_freq: float | None = None,
+        max_cached_row_groups: int = 3,
+    ):
+        super().__init__(info, ch_names, sfreq, n_samples, t0, line_freq=line_freq)
+        self._path = Path(path)
+        self._pf = pq.ParquetFile(self._path, memory_map=True)
+        self._index = {ch: i for i, ch in enumerate(self.ch_names)}
+        self._max_cache = max(1, int(max_cached_row_groups))
+        self._cache: OrderedDict[int, np.ndarray] = OrderedDict()
+
+        # Precompute [start, stop) row bounds for every row group from footer metadata.
+        starts = np.empty(self._pf.num_row_groups, dtype=np.int64)
+        stops = np.empty(self._pf.num_row_groups, dtype=np.int64)
+        cursor = 0
+        for rg in range(self._pf.num_row_groups):
+            n_rg = self._pf.metadata.row_group(rg).num_rows
+            starts[rg] = cursor
+            cursor += n_rg
+            stops[rg] = cursor
+        self._rg_starts = starts
+        self._rg_stops = stops
+
+    def _get_row_group(self, rg: int) -> np.ndarray:
+        arr = self._cache.get(rg)
+        if arr is not None:
+            self._cache.move_to_end(rg)
+            return arr
+        table = self._pf.read_row_group(rg, columns=self.ch_names)
+        arr = np.vstack([col.to_numpy(zero_copy_only=False).astype(np.float32, copy=False) for col in table.columns])
+        self._cache[rg] = arr
+        while len(self._cache) > self._max_cache:
+            self._cache.popitem(last=False)
+        return arr
+
+    def _read(self, start: int, stop: int, channels: list[str]) -> np.ndarray:
+        if not channels or stop <= start:
+            return np.empty((len(channels), max(stop - start, 0)), dtype=np.float32)
+        ch_idx = [self._index[ch] for ch in channels]
+        first_rg = int(np.searchsorted(self._rg_stops, start, side="right"))
+        last_rg = int(np.searchsorted(self._rg_starts, stop - 1, side="right")) - 1
+        out = np.empty((len(channels), stop - start), dtype=np.float32)
+        pos = 0
+        for rg in range(max(first_rg, 0), min(last_rg, self._pf.num_row_groups - 1) + 1):
+            rg_start = int(self._rg_starts[rg])
+            rg_stop = int(self._rg_stops[rg])
+            lo = max(start, rg_start) - rg_start
+            hi = min(stop, rg_stop) - rg_start
+            if hi <= lo:
+                continue
+            block = self._get_row_group(rg)
+            n_take = hi - lo
+            out[:, pos : pos + n_take] = block[ch_idx, lo:hi]
+            pos += n_take
+        return out
+
+
 class ArrayRecording(Recording):
     """Recording fully held in memory as a (n_channels, n_samples) array."""
 
-    def __init__(self, info: RecordingInfo, data: np.ndarray, ch_names: list[str], sfreq: float, t0: float = 0.0):
-        super().__init__(info, ch_names, sfreq, data.shape[1], t0)
+    def __init__(
+        self,
+        info: RecordingInfo,
+        data: np.ndarray,
+        ch_names: list[str],
+        sfreq: float,
+        t0: float = 0.0,
+        line_freq: float | None = None,
+    ):
+        super().__init__(info, ch_names, sfreq, data.shape[1], t0, line_freq=line_freq)
         self._data = data
         self._index = {ch: i for i, ch in enumerate(self.ch_names)}
 
@@ -131,6 +227,7 @@ class ParquetLoader(BaseRecordingLoader):
     Layouts
     -------
     ``wide`` (default): one row per sample, one column per channel, optional ``time_column``.
+        Loaded lazily per row group via ``ParquetFileRecording`` so multi-GB files open instantly.
     ``long``: columns ``time_column``, ``channel_column``, ``value_column`` (tidy format).
 
     The sampling rate is resolved in this order: parquet key-value metadata
@@ -144,36 +241,71 @@ class ParquetLoader(BaseRecordingLoader):
     channel_column: str = "channel"
     value_column: str = "value"
     fallback_sfreq: float | None = None
-    exclude_columns: tuple[str, ...] = field(default_factory=tuple)
+    exclude_columns: tuple[str, ...] = DEFAULT_EXCLUDE_COLUMNS
+    exclude_aux_channels: bool = True
+
+    def _select_channels(self, schema: pa.Schema) -> list[str]:
+        excluded = set(self.exclude_columns) | {self.time_column}
+        ch_names = []
+        for field_ in schema:
+            name = field_.name
+            if name in excluded:
+                continue
+            if self.exclude_aux_channels and _AUX_CHANNEL_RE.match(name.strip()):
+                continue
+            if pa.types.is_floating(field_.type) or pa.types.is_integer(field_.type):
+                ch_names.append(name)
+        return ch_names
 
     def load(self, info: RecordingInfo) -> Recording:
-        table = pq.read_table(info.path, memory_map=True)
-        meta = _decode_metadata(table.schema.metadata)
         if self.layout == "long":
+            table = pq.read_table(info.path, memory_map=True)
+            meta = _decode_metadata(table.schema.metadata)
             table = self._long_to_wide(table)
-        elif {self.channel_column, self.value_column} <= set(table.column_names):
+            times = None
+            if self.time_column in table.column_names:
+                times = table.column(self.time_column).to_numpy()
+                table = table.drop_columns([self.time_column])
+            ch_names = self._select_channels(table.schema)
+            if not ch_names:
+                raise ValueError(f"No numeric channel columns found in {info.path}")
+            sfreq = self._resolve_sfreq(meta, times, info.path)
+            t0 = float(times[0]) if times is not None and len(times) else 0.0
+            subject_id = str(meta.get("subject_id", info.subject_id))
+            info = RecordingInfo(subject_id=subject_id, recording_id=info.recording_id, path=info.path)
+            return ArrowRecording(info, table.select(ch_names), ch_names, sfreq, t0)
+
+        pf = pq.ParquetFile(info.path, memory_map=True)
+        schema = pf.schema_arrow
+        meta = _decode_metadata(schema.metadata)
+        col_names = set(schema.names)
+        if {self.channel_column, self.value_column} <= col_names:
             raise ValueError(
                 f"{info.path.name} has '{self.channel_column}'/'{self.value_column}' columns; it looks like a "
                 "long-layout file - set layout='long'."
             )
 
         times = None
-        if self.time_column in table.column_names:
-            times = table.column(self.time_column).to_numpy()
-            table = table.drop_columns([self.time_column])
+        if self.time_column in col_names and pf.num_row_groups > 0:
+            times = pf.read_row_group(0, columns=[self.time_column]).column(self.time_column).to_numpy()
 
-        ch_names = [
-            name
-            for name, typ in zip(table.column_names, table.schema.types)
-            if name not in self.exclude_columns and (pa.types.is_floating(typ) or pa.types.is_integer(typ))
-        ]
+        ch_names = self._select_channels(schema)
         if not ch_names:
             raise ValueError(f"No numeric channel columns found in {info.path}")
         sfreq = self._resolve_sfreq(meta, times, info.path)
         t0 = float(times[0]) if times is not None and len(times) else 0.0
+        line_freq = meta.get("line_freq") or meta.get("power_line_frequency")
         subject_id = str(meta.get("subject_id", info.subject_id))
         info = RecordingInfo(subject_id=subject_id, recording_id=info.recording_id, path=info.path)
-        return ArrowRecording(info, table.select(ch_names), ch_names, sfreq, t0)
+        return ParquetFileRecording(
+            info=info,
+            path=info.path,
+            ch_names=ch_names,
+            sfreq=sfreq,
+            n_samples=pf.metadata.num_rows,
+            t0=t0,
+            line_freq=float(line_freq) if line_freq is not None else None,
+        )
 
     def _long_to_wide(self, table: pa.Table) -> pa.Table:
         df = table.to_pandas()
@@ -214,7 +346,16 @@ class EdfLoader(BaseRecordingLoader):
         if self.exclude_channels:
             raw.drop_channels([ch for ch in self.exclude_channels if ch in raw.ch_names])
         data = (raw.get_data() * 1e6).astype(np.float32)
-        return ArrayRecording(info, data, list(raw.ch_names), raw.info["sfreq"])
+        line_freq = None
+        sidecar = info.path.with_suffix(".json")
+        if sidecar.exists():
+            try:
+                meta = json.loads(sidecar.read_text(encoding="utf-8"))
+                if meta.get("PowerLineFrequency") is not None:
+                    line_freq = float(meta["PowerLineFrequency"])
+            except (OSError, ValueError):
+                pass
+        return ArrayRecording(info, data, list(raw.ch_names), raw.info["sfreq"], line_freq=line_freq)
 
 
 LOADER_REGISTRY: dict[str, type[BaseRecordingLoader]] = {}

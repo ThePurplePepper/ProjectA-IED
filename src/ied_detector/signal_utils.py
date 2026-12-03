@@ -52,11 +52,32 @@ def split_contact(name: str) -> tuple[str, int | None]:
 
 
 def bipolar_parts(name: str) -> tuple[str, str] | None:
-    """``("LA1", "LA2")`` for a pre-referenced bipolar channel name like ``"LA1-LA2"``, else ``None``."""
-    parts = name.split("-")
-    if len(parts) == 2 and all(split_contact(p)[1] is not None for p in parts):
-        return parts[0].strip(), parts[1].strip()
-    return None
+    """``("LA1", "LA2")`` or ``("P1-1", "P1-2")`` for a bipolar channel name, else ``None``.
+
+    Both sides of the separating hyphen must look like valid contacts with a non-empty alphabetic
+    shaft prefix and trailing contact number, so monopolar names like ``"P1-1"`` return ``None``.
+    """
+    s = name.strip()
+    if "-" not in s:
+        return None
+    fallback: tuple[str, str] | None = None
+    for i, ch in enumerate(s):
+        if ch != "-":
+            continue
+        a, b = s[:i].strip(), s[i + 1 :].strip()
+        if not (a and b and a[0].isalpha() and b[0].isalpha()):
+            continue
+        sa, na = split_contact(a)
+        sb, nb = split_contact(b)
+        if na is None or nb is None:
+            continue
+        if not (sa and sb and any(c.isalpha() for c in sa) and any(c.isalpha() for c in sb)):
+            continue
+        if sa == sb:
+            return a, b
+        if fallback is None:
+            fallback = (a, b)
+    return fallback
 
 
 def is_bipolar_name(name: str) -> bool:

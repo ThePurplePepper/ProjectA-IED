@@ -136,14 +136,15 @@ A Streamlit app for reviewing candidate IED events and saving human labels.
 
     uv run streamlit run app/annotator_gui.py
 
-* **Data:** the app scans the data directory (default `<repo>/data`, changeable in the sidebar) recursively for:
-  * **BIDS iEEG EDF** – e.g. `data/ieeg_ieds_bids/sub-01/ieeg/sub-01_task-sleep_ieeg.edf` (loaded with MNE, shown in µV; `subject_id` = `sub-XX`; `derivatives/` is skipped).
-  * **Parquet** – `data/<subject_id>/<recording>.parquet`, *wide* by default (one column per channel, with an `sfreq` metadata key or a `time` column); *long* (`time`/`channel`/`value`) can be selected in the sidebar.
+* **Data:** the app scans the data directory (default `<repo>/data`, changeable in the foldable **📂 Data** sidebar section) recursively for:
+  * **BIDS iEEG EDF** – e.g. `data/public_bids/ieeg_ieds_bids/sub-01/ieeg/sub-01_task-sleep_ieeg.edf` (loaded with MNE, shown in µV; `subject_id` = `sub-XX`; `derivatives/` is skipped).
+  * **Parquet** – `data/<subject_id>/<recording>.parquet`, *wide* by default (streamed lazily per row group via `ParquetFileRecording` so multi-GB 4096 Hz recordings open in ~120 ms; metadata/aux columns like `sample_index`, `absolute_timestamp_utc`, `DC*` are skipped automatically); *long* (`time`/`channel`/`value`) can be selected under **📂 Data**.
   * If nothing is found, the sidebar offers to generate a synthetic sample recording.
-* **Candidates:** choose the source in the sidebar:
+* **Candidates:** choose the source under **🎯 Candidates** in the sidebar:
+  * *Suspected IEDs (Multi-Sign Detector)* – unsupervised high-recall Stage-1 proposer combining 5 literature-backed signs (multi-scale Ricker wavelet + 4–45 Hz spike band, 15–60 Hz subband log-TKEO, amplitude × slope, Janca 10–60 Hz log-envelope, and anti-spindle/entropy transient morphology) with continuous multi-channel co-activation and incremental forward scanning. Includes sensitivity presets (`Max Recall 0.55` through `Ultra-Strict 0.85`) with a toggleable **📊 BIDS benchmark stats** panel and live `< 20 ms` threshold / `min_channels` / sign controls. Full algorithm, parameter reference, and 25-subject benchmark tables: [`docs/detector.md`](docs/detector.md).
   * *Expert annotations (BIDS events)* – marks from `<rec>_events.tsv`, with channels from `derivatives/<rec>_events_interpretation.tsv`; each mark becomes a window centred on it.
-  * *Random windows* – `DummyDisplayer`. New detectors subclass `ied_detector.displayer.BaseEventDisplayer`.
-* **Shortcuts:** `1` IED · `2` Non-IED · `3` Uncertain (auto-advance) · `←` / `→` previous / next.
+  * Custom detectors only need to subclass `ied_detector.displayer.BaseEventDisplayer`.
+* **Shortcuts & Navigation:** `1` IED · `2` Non-IED · `3` Uncertain (auto-advance, scanning forward automatically on long recordings) · `←` / `→` previous / next · click any channel label on the left y-axis to toggle that trace on/off (scales with zoom) · **Jump to event** retains both active candidates and previously visited/saved events.
 * **Views:** the main panel has a **📈 Traces** tab and a **🧠 3D brain** tab (only the open tab is rendered; labelling buttons and shortcuts work in both).
 * **3D brain:** a semi-transparent `fsaverage5` pial cortex (~10k vertices / hemisphere) coloured by Destrieux region, plus low-poly hippocampus / amygdala meshes (Harvard-Oxford). Rotate / zoom / pan with the mouse; hover names the region; legend items toggle single regions, and the toggles above the plot hide a hemisphere or the subcortical meshes. The camera persists while navigating candidates.
   * When the recording has coordinates (BIDS `sub-XX_electrodes.tsv` + `*_coordsystem.json`, or a `<stem>_electrodes.tsv` sidecar next to a parquet file), each contact is drawn per shaft (line through its contacts). Hover shows the channel, shaft, MNI x/y/z, Harvard-Oxford region (nearest grey-matter region within 5 mm for white-matter contacts) and hemisphere. Candidate channels are red, larger and labelled; channels shown in the trace viewer are opaque, filtered-out ones faded. In the bipolar montage channels sit at the midpoint of their two contacts; pairs with a contact lacking coordinates are skipped and listed under the plot.

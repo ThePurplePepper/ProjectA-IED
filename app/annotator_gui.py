@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 from brain_view import TEMPLATE_NOTE, brain_figure, cortex_traces, electrode_traces, subcortical_traces
 
 from ied_detector.annotation_store import LABELS, AnnotationStore
@@ -22,7 +23,16 @@ from ied_detector.data_loader import (
     generate_synthetic_recording,
     load_recording,
 )
-from ied_detector.displayer import BidsEventsDisplayer, DummyDisplayer
+from ied_detector.detector import (
+    SIGN_LABELS,
+    SIGN_NAMES,
+    DetectorConfig,
+    deduplicate_candidates,
+    empty_candidates_df,
+    rescore_candidates,
+    scan_chunk,
+)
+from ied_detector.displayer import BidsEventsDisplayer
 from ied_detector.signal_utils import (
     bandpass,
     bipolar_pairs,
@@ -62,10 +72,215 @@ RAW_OVERLAY_COLOR = "rgba(150, 150, 150, 0.6)"
 TRACE_SPACING_STD = 8.0
 LABEL_ICONS = {"IED": "🔴", "Non-IED": "🟢", "Uncertain": "🟡"}
 LABEL_SHORTCUTS = {"IED": "1", "Non-IED": "2", "Uncertain": "3"}
+SOURCE_DETECTOR = "Suspected IEDs (Multi-Sign Detector)"
 SOURCE_EXPERT = "Expert annotations (BIDS events)"
-SOURCE_RANDOM = "Random windows (DummyDisplayer)"
+DETECTOR_PRESETS: dict[str, tuple[float, int] | None] = {
+    "Max Recall (0.55)": (0.55, 2),
+    "High Recall (0.60)": (0.60, 2),
+    "Balanced (0.70)": (0.70, 2),
+    "Strict (0.80)": (0.80, 2),
+    "Ultra-Strict (0.85)": (0.85, 2),
+    "Custom": None,
+}
+# Exact 25-subject BIDS benchmark stats (76.7 min, 853 expert IEDs, Mode 3: min_ch>=2 + MC consensus, +/-0.25s).
+BIDS_BENCHMARK_STATS: dict[float, dict[str, float]] = {
+    0.35: dict(rec=0.966, rec50=0.989, subj=0.971, prec=0.065, f1=0.122, tp_m=10.7, fp_m=154.6, tp_fp=0.07, fp_tp=14.40),
+    0.45: dict(rec=0.955, rec50=0.978, subj=0.964, prec=0.089, f1=0.162, tp_m=10.6, fp_m=109.1, tp_fp=0.10, fp_tp=10.27),
+    0.50: dict(rec=0.938, rec50=0.960, subj=0.955, prec=0.108, f1=0.194, tp_m=10.4, fp_m=86.1, tp_fp=0.12, fp_tp=8.25),
+    0.55: dict(rec=0.920, rec50=0.947, subj=0.943, prec=0.138, f1=0.239, tp_m=10.2, fp_m=64.1, tp_fp=0.16, fp_tp=6.26),
+    0.60: dict(rec=0.898, rec50=0.918, subj=0.933, prec=0.174, f1=0.292, tp_m=10.0, fp_m=47.3, tp_fp=0.21, fp_tp=4.74),
+    0.65: dict(rec=0.875, rec50=0.891, subj=0.901, prec=0.221, f1=0.352, tp_m=9.7, fp_m=34.3, tp_fp=0.28, fp_tp=3.53),
+    0.70: dict(rec=0.849, rec50=0.860, subj=0.880, prec=0.281, f1=0.423, tp_m=9.4, fp_m=24.1, tp_fp=0.39, fp_tp=2.55),
+    0.75: dict(rec=0.811, rec50=0.819, subj=0.849, prec=0.355, f1=0.494, tp_m=9.0, fp_m=16.4, tp_fp=0.55, fp_tp=1.82),
+    0.80: dict(rec=0.760, rec50=0.767, subj=0.794, prec=0.473, f1=0.583, tp_m=8.4, fp_m=9.4, tp_fp=0.90, fp_tp=1.11),
+    0.85: dict(rec=0.680, rec50=0.687, subj=0.670, prec=0.637, f1=0.658, tp_m=7.6, fp_m=4.3, tp_fp=1.76, fp_tp=0.57),
+}
 
 st.set_page_config(page_title="IED Annotator", page_icon="🧠", layout="wide")
+# 1. Force LTR layout & React Aria locale (fixes RTL slider inversion on Hebrew browsers).
+# 2. Sticky status bar (keeps patient top-left & color-coded confidence visible while scrolling).
+# 3. Clickable left y-axis channel labels on 2D trace plots (scales with zoom; hides right legend).
+st.markdown(
+    """
+    <style>
+    html, body, .stApp, [data-testid="stSidebar"], [data-testid="stSlider"], [data-rac] {
+        direction: ltr !important;
+    }
+    div[data-testid="stElementContainer"]:has(.ied-sticky-bar) {
+        position: sticky !important;
+        top: 3.1rem;
+        z-index: 990;
+    }
+    .ied-sticky-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        background: #ffffff;
+        border: 1px solid #cbd5e1;
+        border-radius: 10px;
+        padding: 6px 12px;
+        box-shadow: 0 3px 12px rgba(15, 23, 42, 0.10);
+        margin-bottom: 6px;
+    }
+    .ied-sticky-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        font-size: 0.85rem;
+        color: #0f172a;
+    }
+    .ied-patient-pill {
+        font-weight: 700;
+        background: #f1f5f9;
+        border: 1px solid #cbd5e1;
+        border-radius: 6px;
+        padding: 2px 7px;
+    }
+    .ied-sticky-right {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+    }
+    .ied-conf-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-weight: 700;
+        font-size: 0.85rem;
+        border-radius: 999px;
+        padding: 2px 10px;
+        border: 1.5px solid;
+    }
+    .ied-conf-bar {
+        width: 40px;
+        height: 6px;
+        background: rgba(15, 23, 42, 0.12);
+        border-radius: 999px;
+        overflow: hidden;
+        display: inline-block;
+    }
+    .ied-conf-bar > span {
+        display: block;
+        height: 100%;
+        border-radius: 999px;
+    }
+    .ied-label-pill {
+        font-size: 0.82rem;
+        font-weight: 600;
+        background: #f8fafc;
+        border: 1px solid #cbd5e1;
+        border-radius: 999px;
+        padding: 2px 8px;
+        color: #334155;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+components.html(
+    """
+    <script>
+    (function () {
+        const win = window.parent;
+        const doc = win.document;
+
+        function forceLtr() {
+            try {
+                const sym = win.Symbol.for("react-aria.i18n.locale");
+                if (win[sym] !== "en-US") {
+                    win[sym] = "en-US";
+                    win.dispatchEvent(new win.Event("languagechange"));
+                }
+            } catch (e) {}
+        }
+
+        function syncYAxisToggles(gd) {
+            if (!gd || !gd.data) return;
+            const yticks = gd.querySelectorAll(".ytick text");
+            if (!yticks.length) return;
+
+            // Keep Plotly's legend invisible (opacity 0 keeps bbox intact for dragElement) on 2D trace plots.
+            const legend = gd.querySelector(".legend");
+            if (legend) {
+                legend.style.opacity = "0";
+                legend.style.pointerEvents = "none";
+            }
+
+            const hidden = new Set();
+            for (const tr of gd.data) {
+                if (tr && tr.legendgroup && tr.visible === "legendonly") {
+                    hidden.add(String(tr.legendgroup));
+                }
+            }
+
+            yticks.forEach((txt) => {
+                const chName = (txt.textContent || "").trim();
+                if (!chName) return;
+                txt.style.cursor = "pointer";
+                txt.style.pointerEvents = "all";
+                txt.style.userSelect = "none";
+                const isOff = hidden.has(chName);
+                txt.style.opacity = isOff ? "0.32" : "1";
+                txt.style.textDecoration = isOff ? "line-through" : "none";
+
+                if (!txt.dataset.iedToggleBound) {
+                    txt.dataset.iedToggleBound = "1";
+                    txt.addEventListener("click", (ev) => {
+                        ev.stopPropagation();
+                        const name = (txt.textContent || "").trim();
+                        const traces = gd.querySelectorAll(".legend g.traces");
+                        for (const g of traces) {
+                            const lt = g.querySelector(".legendtext");
+                            if (lt && (lt.textContent || "").trim() === name) {
+                                const toggle = g.querySelector("rect.legendtoggle") || g;
+                                const rect = toggle.getBoundingClientRect();
+                                const cx = rect.left + rect.width / 2;
+                                const cy = rect.top + rect.height / 2;
+                                // Plotly's legend uses dragElement (mousedown + mouseup within drag threshold).
+                                const base = { bubbles: true, cancelable: true, button: 0, clientX: cx, clientY: cy, view: win };
+                                toggle.dispatchEvent(new win.MouseEvent("mousedown", { ...base, buttons: 1 }));
+                                toggle.dispatchEvent(new win.MouseEvent("mouseup", { ...base, buttons: 0 }));
+                                toggle.dispatchEvent(new win.MouseEvent("click", { ...base, buttons: 0 }));
+                                setTimeout(() => syncYAxisToggles(gd), 80);
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        function bindAllPlots() {
+            try {
+                doc.querySelectorAll(".js-plotly-plot").forEach((gd) => {
+                    syncYAxisToggles(gd);
+                    if (!gd.dataset.iedPlotBound && typeof gd.on === "function") {
+                        gd.dataset.iedPlotBound = "1";
+                        gd.on("plotly_afterplot", () => syncYAxisToggles(gd));
+                        gd.on("plotly_relayout", () => setTimeout(() => syncYAxisToggles(gd), 30));
+                    }
+                });
+            } catch (e) {}
+        }
+
+        forceLtr();
+        setTimeout(forceLtr, 150);
+        bindAllPlots();
+        setTimeout(bindAllPlots, 250);
+
+        if (!win.__iedDomObserver) {
+            win.__iedDomObserver = new win.MutationObserver(() => bindAllPlots());
+            win.__iedDomObserver.observe(doc.body, { childList: true, subtree: true });
+        }
+    })();
+    </script>
+    """,
+    height=0,
+    width=0,
+)
 
 
 # --------------------------------------------------------------------------- cached helpers
@@ -76,12 +291,82 @@ def _load(path: str, mtime: float, subject_id: str, recording_id: str, loader_kw
 
 
 @st.cache_data(max_entries=16, show_spinner=False)
-def _candidates(
-    _recording: Recording, rec_key: str, mtime: float, source: str, n: int, seed: int, window_sec: float
+def _expert_candidates(_recording: Recording, rec_key: str, mtime: float, window_sec: float) -> pd.DataFrame:
+    return BidsEventsDisplayer(window_sec=window_sec).get_candidates(_recording)
+
+
+def _get_scan_state(scan_key: tuple, start_sec: float) -> dict:
+    """Per-recording incremental scan cache (persists when switching recordings or montages)."""
+    states: dict = st.session_state.setdefault("scan_states", {})
+    if scan_key not in states:
+        states[scan_key] = {
+            "start_sec": float(start_sec),
+            "scanned_until": float(start_sec),
+            "raw_df": empty_candidates_df(),
+        }
+    return states[scan_key]
+
+
+def _append_chunk_results(state: dict, part: pd.DataFrame, merge_window_sec: float) -> None:
+    if part.empty:
+        return
+    if state["raw_df"].empty:
+        state["raw_df"] = part.reset_index(drop=True)
+    else:
+        state["raw_df"] = deduplicate_candidates(
+            pd.concat([state["raw_df"], part], ignore_index=True),
+            merge_window_sec=merge_window_sec,
+        )
+
+
+def advance_scan(
+    recording: Recording,
+    state: dict,
+    det_cfg: DetectorConfig,
+    *,
+    min_step_sec: float = 30.0,
+    target_min_events: int | None = None,
+    max_scan_sec: float = 300.0,
 ) -> pd.DataFrame:
-    if source == SOURCE_EXPERT:
-        return BidsEventsDisplayer(window_sec=window_sec).get_candidates(_recording)
-    return DummyDisplayer(n_candidates=n, seed=seed, window_sec=window_sec).get_candidates(_recording)
+    """Scan forward in ``det_cfg.chunk_sec`` chunks until ``min_step_sec`` (and optional new event) is met."""
+    start_cursor = float(state["scanned_until"])
+    limit = min(float(recording.duration_sec), start_cursor + max(min_step_sec, max_scan_sec))
+    min_until = min(float(recording.duration_sec), start_cursor + min_step_sec)
+
+    while state["scanned_until"] < limit:
+        t0 = float(state["scanned_until"])
+        t1 = min(t0 + det_cfg.chunk_sec, float(recording.duration_sec))
+        part = scan_chunk(recording, t0, t1, cfg=det_cfg)
+        _append_chunk_results(state, part, det_cfg.merge_window_sec)
+        state["scanned_until"] = t1
+
+        if state["scanned_until"] >= min_until:
+            if target_min_events is None:
+                break
+            filtered = rescore_candidates(state["raw_df"], det_cfg, apply_filters=True)
+            if len(filtered) >= target_min_events:
+                return filtered
+
+    return rescore_candidates(state["raw_df"], det_cfg, apply_filters=True)
+
+
+def scan_full_recording(recording: Recording, state: dict, det_cfg: DetectorConfig) -> pd.DataFrame:
+    """Scan remaining recording duration with a live Streamlit progress bar."""
+    rem_start = float(state["scanned_until"])
+    total = max(float(recording.duration_sec) - rem_start, 1e-6)
+    bar = st.progress(0.0, text=f"Scanning recording ({rem_start:.0f}s → {recording.duration_sec:.0f}s)…")
+    try:
+        while state["scanned_until"] < recording.duration_sec:
+            t0 = float(state["scanned_until"])
+            t1 = min(t0 + det_cfg.chunk_sec, float(recording.duration_sec))
+            part = scan_chunk(recording, t0, t1, cfg=det_cfg)
+            _append_chunk_results(state, part, det_cfg.merge_window_sec)
+            state["scanned_until"] = t1
+            frac = min((t1 - rem_start) / total, 1.0)
+            bar.progress(frac, text=f"Scanned {t1:.0f}s / {recording.duration_sec:.0f}s…")
+    finally:
+        bar.empty()
+    return rescore_candidates(state["raw_df"], det_cfg, apply_filters=True)
 
 
 @st.cache_resource(show_spinner="Preparing template brain (first run downloads ~30 MB of atlases)…")
@@ -131,19 +416,102 @@ def _static_brain(hemis: tuple[str, ...], subcortical: bool, opacity: float) -> 
     return traces + (subcortical_traces(assets, opacity) if subcortical else [])
 
 
-# --------------------------------------------------------------------------- sidebar
-def sidebar() -> dict:
-    sb = st.sidebar
-    sb.header("📂 Data")
-    data_dir = Path(sb.text_input("Data directory", str(REPO_ROOT / "data"))).expanduser()
-    recordings = discover_recordings(data_dir)
+def _apply_preset() -> None:
+    vals = DETECTOR_PRESETS.get(st.session_state.get("det_preset"))
+    if vals is not None:
+        st.session_state.det_thr_slider = vals[0]
+        st.session_state.det_min_ch_slider = vals[1]
 
-    with sb.expander("Parquet format (.parquet files only)", expanded=False):
+
+def _sync_preset_from_sliders() -> None:
+    cur = (
+        round(float(st.session_state.get("det_thr_slider", 0.60)), 2),
+        int(st.session_state.get("det_min_ch_slider", 2)),
+    )
+    matched = next((name for name, vals in DETECTOR_PRESETS.items() if vals == cur), "Custom")
+    st.session_state.det_preset = matched
+
+
+def _render_preset_stats(thr: float, min_ch: int) -> None:
+    """Compact sidebar card showing BIDS benchmark Recall, Precision, TP/FP rates, and ratio."""
+    nearest_thr = min(BIDS_BENCHMARK_STATS, key=lambda t: abs(t - thr))
+    s = BIDS_BENCHMARK_STATS[nearest_thr]
+    approx_note = f" (nearest benchmark: {nearest_thr:.2f})" if abs(nearest_thr - thr) > 0.005 else ""
+    ch_note = " · benchmarked at min_ch ≥ 2" if min_ch != 2 else ""
+    ratio_str = f"{s['tp_fp']:.2f} : 1" if s["tp_fp"] >= 1.0 else f"1 : {s['fp_tp']:.2f}"
+    st.markdown(
+        f"""
+        <div style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:8px 10px;
+                    font-size:0.80rem; line-height:1.45; margin:4px 0 8px 0; color:#0f172a;">
+          <div style="font-weight:700; margin-bottom:4px;">📊 BIDS 25-Subject Benchmark{approx_note}</div>
+          <div><b>Recall (±0.25s / ±0.50s):</b> {100*s['rec']:.1f}% / {100*s['rec50']:.1f}%
+               <span style="color:#475569;">(subj avg {100*s['subj']:.1f}%)</span></div>
+          <div><b>Precision / F1:</b> {100*s['prec']:.1f}% / {s['f1']:.3f}</div>
+          <div><b>TP rate / FP rate:</b> {s['tp_m']:.1f} / min vs {s['fp_m']:.1f} / min</div>
+          <div><b>TP : FP ratio:</b> {ratio_str}
+               <span style="color:#475569;">(TP/FP = {s['tp_fp']:.2f})</span></div>
+          <div style="color:#64748b; font-size:0.74rem; margin-top:3px;">
+            76.7 min · 853 expert IEDs{ch_note}
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _confidence_style(score: float) -> tuple[str, str, str, str]:
+    """Return ``(bg, border, text_color, tier_label)`` color-coded by confidence intensity."""
+    s = float(score)
+    if s >= 0.80:
+        return "#fde8e8", "#dc2626", "#991b1b", "Very High"
+    if s >= 0.70:
+        return "#ffedd5", "#ea580c", "#9a3412", "High"
+    if s >= 0.60:
+        return "#fef9c3", "#ca8a04", "#854d0e", "Moderate"
+    return "#f1f5f9", "#64748b", "#334155", "Low"
+
+
+def render_sticky_bar(info: RecordingInfo, ev: pd.Series, pos_text: str, current_label: str | None) -> None:
+    """Sticky top bar showing patient (top-left) and color-coded confidence (top-right) while scrolling."""
+    bg, border, fg, tier = _confidence_style(ev.confidence_score)
+    pct = int(round(np.clip(float(ev.confidence_score), 0.0, 1.0) * 100))
+    lbl_text = f"{LABEL_ICONS[current_label]} {current_label}" if current_label else "⚪ Unlabelled"
+    st.markdown(
+        f"""
+        <div class="ied-sticky-bar">
+          <div class="ied-sticky-left">
+            <span class="ied-patient-pill">🧠 {info.key}</span>
+            <span><b>{pos_text}</b> · t = {ev.onset_sec:.3f} s</span>
+          </div>
+          <div class="ied-sticky-right">
+            <span class="ied-conf-pill" style="background:{bg}; border-color:{border}; color:{fg};">
+              Confidence {ev.confidence_score:.2f} ({tier})
+              <span class="ied-conf-bar"><span style="width:{pct}%; background:{border};"></span></span>
+            </span>
+            <span class="ied-label-pill">{lbl_text}</span>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+# --------------------------------------------------------------------------- sidebar + top patient selector
+def sidebar_data_and_patient() -> dict:
+    """Foldable Data section in sidebar + Patient / Recording picker at the top of the main page."""
+    sb = st.sidebar
+    with sb.expander("📂 Data", expanded=False):
+        data_dir = Path(st.text_input("Data directory", str(REPO_ROOT / "data"))).expanduser()
+        reviewer = st.text_input("Reviewer", getpass.getuser()).strip()
+        ann_dir = Path(st.text_input("Annotations directory", str(REPO_ROOT / "outputs" / "annotations"))).expanduser()
+        st.caption("Parquet format (.parquet files only)")
         layout = st.selectbox("Layout", ["wide", "long"], help="wide: one column per channel; long: time/channel/value")
         time_col = st.text_input("Time column (optional)", "time")
         ch_col = st.text_input("Channel column (long layout)", "channel", disabled=layout != "long")
         val_col = st.text_input("Value column (long layout)", "value", disabled=layout != "long")
         fallback = st.number_input("Fallback sfreq (Hz, 0 = none)", min_value=0.0, value=0.0, step=1.0)
+
+    recordings = discover_recordings(data_dir)
     loader_kwargs = (
         ("layout", layout),
         ("time_column", time_col),
@@ -153,6 +521,7 @@ def sidebar() -> dict:
     )
 
     if not recordings:
+        st.title("🧠 IED Annotator")
         sb.warning(f"No .parquet / .edf recordings found in `{data_dir}`.")
         if sb.button("Generate synthetic sample recording", type="primary"):
             generate_synthetic_recording(data_dir / "sub-synthetic" / "synthetic-01.parquet")
@@ -164,41 +533,128 @@ def sidebar() -> dict:
         )
         st.stop()
 
-    info = sb.selectbox("Recording (subject / recording)", recordings, format_func=lambda r: r.key)
-    reviewer = sb.text_input("Reviewer", getpass.getuser()).strip()
-    ann_dir = Path(sb.text_input("Annotations directory", str(REPO_ROOT / "outputs" / "annotations"))).expanduser()
-
-    sb.header("🎯 Candidates")
-    sources = [SOURCE_EXPERT, SOURCE_RANDOM] if BidsEventsDisplayer.is_available(info.path) else [SOURCE_RANDOM]
-    source = sb.radio("Candidate source", sources)
-    n_cand, seed = 0, 0
-    if source == SOURCE_RANDOM:
-        n_cand = int(sb.number_input("Number of candidates", 1, 5000, 20))
-        seed = int(sb.number_input("Random seed", 0, 2**31 - 1, 0))
-    win = float(sb.number_input("Candidate window (s)", 0.05, 10.0, 0.3, step=0.05))
-
-    sb.header("📈 Display")
-    pad = sb.slider("Context padding ± (s)", 0.5, 10.0, 2.0, 0.5)
-    montage = sb.radio(
-        "Montage",
-        ["Monopolar", "Bipolar"],
-        horizontal=True,
-        help="Monopolar: single contacts as recorded. Bipolar: the file's own bipolar channels (e.g. LA1-LA2) "
-        "if it has any, otherwise adjacent-contact differences computed from the monopolar contacts.",
+    hdr_left, hdr_right = st.columns([1.2, 2.3], vertical_alignment="bottom")
+    hdr_left.title("🧠 IED Annotator")
+    info = hdr_right.selectbox(
+        "Patient / Recording",
+        recordings,
+        format_func=lambda r: r.key,
+        key="recording_sel",
     )
-    c1, c2 = sb.columns(2)
-    use_bp = c1.toggle("Bandpass", value=True)
-    use_notch = c2.toggle("Notch", value=True)
-    bp = sb.slider("Bandpass (Hz)", 0.1, 500.0, (1.0, 70.0), 0.1, disabled=not use_bp)
-    notch_freq = sb.radio("Line frequency (Hz)", [50, 60], horizontal=True, disabled=not use_notch)
-    overlay_raw = sb.toggle(
-        "Overlay unfiltered traces",
-        value=False,
-        disabled=not (use_bp or use_notch),
-        help="Draw the unfiltered signal in grey behind each filtered trace to see what the filters change.",
-    )
-    gain = sb.slider("Gain", 0.1, 10.0, 1.0, 0.1, help="Amplitude multiplier of every trace.")
-    row_px = sb.slider("Row height (px)", 12, 80, 28, 2, help="Vertical space per channel; changes the plot height.")
+
+    with sb.expander("🎯 Candidates", expanded=True):
+        sources = [SOURCE_DETECTOR, SOURCE_EXPERT] if BidsEventsDisplayer.is_available(info.path) else [SOURCE_DETECTOR]
+        source = st.radio("Candidate source", sources)
+
+        det_thr = 0.40
+        det_min_ch = 2
+        det_use_mc = True
+        det_bipolar = False
+        det_signs = list(SIGN_NAMES)
+        det_start_sec = 0.0
+        det_step_sec = 60.0
+
+        if source == SOURCE_DETECTOR:
+            if "det_thr_slider" not in st.session_state:
+                st.session_state.det_thr_slider = 0.60
+            if "det_min_ch_slider" not in st.session_state:
+                st.session_state.det_min_ch_slider = 2
+            if "det_preset" not in st.session_state or st.session_state.det_preset not in DETECTOR_PRESETS:
+                st.session_state.det_preset = "High Recall (0.60)"
+            st.selectbox(
+                "Sensitivity preset",
+                list(DETECTOR_PRESETS),
+                key="det_preset",
+                on_change=_apply_preset,
+                help="Quick presets calibrated on the 25-subject BIDS dataset; sliders below are always draggable.",
+            )
+            det_thr = float(
+                st.slider(
+                    "Confidence threshold",
+                    0.35,
+                    0.95,
+                    step=0.01,
+                    key="det_thr_slider",
+                    on_change=_sync_preset_from_sliders,
+                    help="Re-filters cached peaks in <20 ms without re-scanning.",
+                )
+            )
+            det_min_ch = int(
+                st.slider(
+                    "Min co-active channels",
+                    1,
+                    6,
+                    step=1,
+                    key="det_min_ch_slider",
+                    on_change=_sync_preset_from_sliders,
+                    help="Cross-channel heuristic: >=2 ignores isolated 1-channel blips (set 1 for per-channel only).",
+                )
+            )
+            if st.toggle("📊 Show preset benchmark stats", value=False, key="show_preset_stats"):
+                _render_preset_stats(det_thr, det_min_ch)
+            det_montage = st.radio(
+                "Detector montage",
+                ["Monopolar", "Bipolar"],
+                horizontal=True,
+                help="Papers 1 & 2 use monopolar; switch to Bipolar if common-mode noise is heavy.",
+            )
+            det_bipolar = det_montage == "Bipolar"
+            show_adv = st.toggle("⚙️ Signs & scan options", value=False)
+            if show_adv:
+                det_use_mc = st.toggle(
+                    "Multi-channel confidence factor",
+                    value=True,
+                    help="Down-weights isolated 1-channel spikes and penalizes global artifacts.",
+                )
+                st.caption("Active signs (instant re-scoring):")
+                det_signs = [s for s in SIGN_NAMES if st.checkbox(SIGN_LABELS[s], value=True, key=f"sign_cb_{s}")]
+                det_start_sec = float(
+                    st.number_input(
+                        "Start scan at (s)",
+                        min_value=0.0,
+                        value=0.0,
+                        step=30.0,
+                        help="Offset from start of recording to begin incremental scanning.",
+                    )
+                )
+                det_step_sec = float(
+                    st.number_input(
+                        "Scan increment (s)",
+                        min_value=30.0,
+                        max_value=600.0,
+                        value=60.0,
+                        step=30.0,
+                        help="Chunk horizon scanned when advancing forward.",
+                    )
+                )
+            else:
+                # Preserve any user choices stored in session state when collapsed
+                det_signs = [s for s in SIGN_NAMES if st.session_state.get(f"sign_cb_{s}", True)]
+
+        win = float(st.number_input("Candidate window (s)", 0.05, 10.0, 0.3, step=0.05))
+
+    with sb.expander("📈 Display", expanded=False):
+        pad = st.slider("Context padding ± (s)", 0.5, 10.0, 2.0, 0.5)
+        montage = st.radio(
+            "Montage",
+            ["Monopolar", "Bipolar"],
+            horizontal=True,
+            help="Monopolar: single contacts as recorded. Bipolar: the file's own bipolar channels (e.g. LA1-LA2) "
+            "if it has any, otherwise adjacent-contact differences computed from the monopolar contacts.",
+        )
+        c1, c2 = st.columns(2)
+        use_bp = c1.toggle("Bandpass", value=True)
+        use_notch = c2.toggle("Notch", value=True)
+        bp = st.slider("Bandpass (Hz)", 0.1, 500.0, (1.0, 70.0), 0.1, disabled=not use_bp)
+        notch_freq = st.radio("Line frequency (Hz)", [50, 60], horizontal=True, disabled=not use_notch)
+        overlay_raw = st.toggle(
+            "Overlay unfiltered traces",
+            value=False,
+            disabled=not (use_bp or use_notch),
+            help="Draw the unfiltered signal in grey behind each filtered trace to see what the filters change.",
+        )
+        gain = st.slider("Gain", 0.1, 10.0, 1.0, 0.1, help="Amplitude multiplier of every trace.")
+        row_px = st.slider("Row height (px)", 12, 80, 28, 2, help="Vertical space per channel; changes the plot height.")
 
     return dict(
         info=info,
@@ -206,8 +662,13 @@ def sidebar() -> dict:
         reviewer=reviewer,
         ann_dir=ann_dir,
         source=source,
-        n_cand=n_cand,
-        seed=seed,
+        det_thr=det_thr,
+        det_min_ch=det_min_ch,
+        det_use_mc=det_use_mc,
+        det_bipolar=det_bipolar,
+        det_signs=tuple(det_signs),
+        det_start_sec=det_start_sec,
+        det_step_sec=det_step_sec,
         win=win,
         pad=pad,
         bipolar=montage == "Bipolar",
@@ -229,16 +690,15 @@ def montage_pool(recording: Recording, bipolar: bool) -> tuple[list[str], bool]:
 
 
 def spatial_filter(positions: pd.DataFrame | None) -> set[str] | None:
-    """Sidebar hemisphere / atlas-region filter; returns the allowed channels, or ``None`` when inactive."""
-    sb = st.sidebar
+    """Hemisphere / atlas-region filter (rendered inside current sidebar container)."""
     if positions is None or positions.empty:
-        sb.radio("Hemisphere", list(HEMI_CHOICES), horizontal=True, disabled=True,
+        st.radio("Hemisphere", list(HEMI_CHOICES), horizontal=True, disabled=True,
                  help="Spatial filters need electrode coordinates, which this recording does not have.")
-        sb.multiselect("Atlas regions", [], disabled=True, placeholder="No electrode coordinates")
+        st.multiselect("Atlas regions", [], disabled=True, placeholder="No electrode coordinates")
         return None
-    hemi = sb.radio("Hemisphere", list(HEMI_CHOICES), horizontal=True, help=SPATIAL_HELP)
+    hemi = st.radio("Hemisphere", list(HEMI_CHOICES), horizontal=True, help=SPATIAL_HELP)
     counts = pd.Series([r for rs in positions["regions"] for r in dict.fromkeys(rs)]).value_counts()
-    regions = sb.multiselect(
+    regions = st.multiselect(
         "Atlas regions",
         sorted(counts.index),
         placeholder="All regions",
@@ -251,17 +711,17 @@ def spatial_filter(positions: pd.DataFrame | None) -> set[str] | None:
 
 
 def channel_selector(pool: list[str], compute: bool, positions: pd.DataFrame | None) -> list[str]:
-    """Shaft + spatial (intersection) + per-channel selection of the montage's channels."""
+    """Foldable sidebar section for shaft + spatial (intersection) + per-channel selection."""
     shafts = group_by_shaft(pool)
-    sb = st.sidebar
-    chosen_shafts = sb.multiselect(
-        "Probes / shafts", list(shafts), default=list(shafts),
-        help="Combined with the hemisphere / region filters below as an intersection.",
-    )
-    allowed = spatial_filter(positions)
-    options = [ch for s in chosen_shafts for ch in shafts[s] if allowed is None or ch in allowed]
-    label = "Contacts (bipolar pairs computed from these)" if compute else "Channels"
-    return sb.multiselect(label, options, default=options)
+    with st.sidebar.expander("🔬 Channels & Spatial", expanded=False):
+        chosen_shafts = st.multiselect(
+            "Probes / shafts", list(shafts), default=list(shafts),
+            help="Combined with the hemisphere / region filters below as an intersection.",
+        )
+        allowed = spatial_filter(positions)
+        options = [ch for s in chosen_shafts for ch in shafts[s] if allowed is None or ch in allowed]
+        label = "Contacts (bipolar pairs computed from these)" if compute else "Channels"
+        return st.multiselect(label, options, default=options)
 
 
 # --------------------------------------------------------------------------- signal + plot
@@ -345,7 +805,9 @@ def build_figure(times, data, raw, names, event: pd.Series, cfg: dict) -> go.Fig
         uirevision=str(event.event_id),
         hovermode="closest",
         plot_bgcolor="white",
-        legend=dict(title="Channels (click to toggle)", itemsizing="constant"),
+        # Keep Plotly's legend mounted inside the plot area (hidden via JS) so clicking left y-axis
+        # channel names triggers Plotly's native trace toggle while giving traces full horizontal width.
+        legend=dict(x=1.0, xanchor="right", y=1.0, bgcolor="rgba(0,0,0,0)", itemsizing="constant"),
         xaxis=dict(title="Time (s)", showgrid=True, gridcolor="#eee", zeroline=False),
         yaxis=dict(
             tickvals=offsets,
@@ -353,6 +815,11 @@ def build_figure(times, data, raw, names, event: pd.Series, cfg: dict) -> go.Fig
                 f"<span style='color:{EVENT_COLOR}'><b>{n}</b></span>" if is_event_trace(n, event_channels) else n
                 for n in names
             ],
+            # Explicit y-range keeps topmost/bottommost channel labels visible (and traces stationary)
+            # when toggled off via clicking the left y-axis.
+            range=[float(offsets[-1] - 0.85 * offset_step), float(offsets[0] + 0.85 * offset_step)]
+            if len(offsets)
+            else None,
             showgrid=False,
             zeroline=False,
         ),
@@ -369,7 +836,8 @@ def plot_caption(sfreq: float, raw: np.ndarray, cfg: dict, compute_bipolar: bool
     )
     text = (
         ":red[**Red**] = channels listed for this candidate (bipolar traces are red if either contact is listed); "
-        f":orange[orange band] = candidate window. Montage: {montage}."
+        ":orange[orange band] = candidate window · **Click any channel name on the left y-axis to toggle it on/off.** "
+        f"Montage: {montage}."
     )
     l_freq, h_freq = cfg["bandpass"] or (1.0, 70.0)
     line = cfg["notch"] or 50
@@ -466,26 +934,45 @@ def next_unlabelled(cands: pd.DataFrame, done: dict[str, str], start: int) -> in
     return None
 
 
-def go_to(delta: int, n: int) -> None:
-    st.session_state.idx = int(np.clip(st.session_state.idx + delta, 0, n - 1))
+def go_to(delta: int, n: int, can_scan_more: bool = False) -> None:
+    st.session_state.pinned_event = None
+    target = st.session_state.idx + delta
+    if delta > 0 and target >= n and can_scan_more:
+        st.session_state.need_scan_more = True
+        st.session_state.idx = n  # will land on first newly discovered suspect
+        return
+    st.session_state.idx = int(np.clip(target, 0, max(n - 1, 0)))
 
 
-def apply_label(label: str, store: AnnotationStore, cands: pd.DataFrame, reviewer: str) -> None:
-    ev = cands.iloc[st.session_state.idx]
+def apply_label(
+    label: str,
+    store: AnnotationStore,
+    cands: pd.DataFrame,
+    ev_dict: dict,
+    reviewer: str,
+    can_scan_more: bool = False,
+) -> None:
     store.annotate(
-        event_id=ev.event_id,
-        subject_id=ev.subject_id,
-        onset_sec=ev.onset_sec,
-        duration_sec=ev.duration_sec,
-        channels=ev.channels,
+        event_id=ev_dict["event_id"],
+        subject_id=ev_dict["subject_id"],
+        onset_sec=ev_dict["onset_sec"],
+        duration_sec=ev_dict["duration_sec"],
+        channels=ev_dict["channels"],
         label=label,
         reviewer=reviewer,
-        notes=st.session_state.get(f"notes_{ev.event_id}", ""),
+        notes=st.session_state.get(f"notes_{ev_dict['event_id']}", ""),
     )
+    st.session_state.pinned_event = None
+    if cands.empty:
+        return
     nxt = next_unlabelled(cands, labelled_ids(store, reviewer), st.session_state.idx)
     if nxt is None:
-        st.session_state.flash = "🎉 All candidate events have been reviewed."
-        go_to(1, len(cands))
+        if can_scan_more:
+            st.session_state.need_scan_more = True
+            st.session_state.idx = len(cands)
+        else:
+            st.session_state.flash = "🎉 All candidate events have been reviewed."
+            go_to(1, len(cands))
     else:
         st.session_state.idx = nxt
 
@@ -494,13 +981,131 @@ def clear_label(store: AnnotationStore, event_id: str, reviewer: str) -> None:
     store.remove(event_id, reviewer)
 
 
-def jump(n: int) -> None:
-    st.session_state.idx = int(np.clip(st.session_state.jump_sel, 0, n - 1))
+def _on_jump(cands: pd.DataFrame, extra_by_id: dict[str, dict]) -> None:
+    eid = st.session_state.get("jump_sel_id")
+    if not eid:
+        return
+    matches = cands.index[cands.event_id == eid].tolist() if not cands.empty else []
+    if matches:
+        st.session_state.idx = int(matches[0])
+        st.session_state.pinned_event = None
+    elif eid in extra_by_id:
+        st.session_state.pinned_event = extra_by_id[eid]
+
+
+def _parse_channels_field(val) -> list[str]:
+    if isinstance(val, (list, tuple)):
+        return [str(c) for c in val if str(c).strip()]
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return []
+    return [c.strip() for c in str(val).split(",") if c.strip()]
+
+
+def _record_visited(rec_key: str, ev: pd.Series) -> None:
+    visited_all: dict = st.session_state.setdefault("visited_events", {})
+    rec_hist: dict[str, dict] = visited_all.setdefault(rec_key, {})
+    rec_hist[str(ev.event_id)] = {
+        "event_id": str(ev.event_id),
+        "subject_id": str(ev.subject_id),
+        "onset_sec": float(ev.onset_sec),
+        "duration_sec": float(ev.duration_sec),
+        "channels": list(ev.channels),
+        "confidence_score": float(ev.confidence_score),
+        "description": str(ev.get("description", "")),
+    }
+
+
+def _build_jump_catalog(
+    cands: pd.DataFrame,
+    store: AnnotationStore,
+    reviewer: str,
+    rec_key: str,
+) -> tuple[list[str], dict[str, dict], dict[str, str]]:
+    """Build jumpable event list combining active candidates + previously saved/visited events."""
+    active_ids = set(cands.event_id.tolist()) if not cands.empty else set()
+    extra_by_id: dict[str, dict] = {}
+    origin_tag: dict[str, str] = {}
+
+    # 1. Previously visited events in this session (even if later filtered out by a stricter threshold)
+    for eid, item in st.session_state.get("visited_events", {}).get(rec_key, {}).items():
+        if eid not in active_ids:
+            extra_by_id[eid] = item
+            origin_tag[eid] = "visited"
+
+    # 2. Previously saved annotations on disk for this recording & reviewer
+    rev_df = store.for_reviewer(reviewer)
+    for _, r in rev_df.iterrows():
+        eid = str(r["event_id"])
+        if eid not in active_ids:
+            prev_item = extra_by_id.get(eid)
+            extra_by_id[eid] = {
+                "event_id": eid,
+                "subject_id": str(r["subject_id"]),
+                "onset_sec": float(r["onset_sec"]),
+                "duration_sec": float(r["duration_sec"]),
+                "channels": _parse_channels_field(r["channels"]),
+                "confidence_score": float(prev_item["confidence_score"]) if prev_item else 1.0,
+                "description": (prev_item["description"] if prev_item else "Saved annotation"),
+            }
+            origin_tag[eid] = "saved"
+
+    entries: list[tuple[float, str, dict, str]] = []
+    for i, r in cands.iterrows():
+        eid = str(r["event_id"])
+        entries.append((float(r["onset_sec"]), eid, r.to_dict(), f"#{i + 1}"))
+    for eid, item in extra_by_id.items():
+        tag = "📌 saved" if origin_tag.get(eid) == "saved" else "🕘 visited"
+        entries.append((float(item["onset_sec"]), eid, item, tag))
+
+    entries.sort(key=lambda x: x[0])
+    done = labelled_ids(store, reviewer)
+    option_ids: list[str] = []
+    labels: dict[str, str] = {}
+    for onset, eid, item, prefix in entries:
+        option_ids.append(eid)
+        lbl = done.get(eid)
+        icon = LABEL_ICONS.get(lbl, "⚪")
+        lbl_str = lbl if lbl else "unlabelled"
+        conf_str = f"conf={float(item['confidence_score']):.2f}"
+        labels[eid] = (
+            f"{prefix}  t={onset:.2f}s  {conf_str}  "
+            f"[{_format_channels_short(item['channels'], 4)}]  {icon} {lbl_str}"
+        )
+    return option_ids, extra_by_id, labels
+
+
+def _channels_pills_html(channels: list[str], limit: int = 6) -> str:
+    if not channels:
+        return "<span style='color:#64748b; font-size:0.85rem;'>—</span>"
+    shown = channels[:limit]
+    pills = "".join(
+        f"<span style='display:inline-block; background:#fef2f2; color:#991b1b; border:1px solid #fecaca; "
+        f"border-radius:5px; padding:1px 6px; margin:2px 3px 2px 0; font-size:0.78rem; font-weight:600;'>{c}</span>"
+        for c in shown
+    )
+    if len(channels) > limit:
+        pills += (
+            f"<span style='display:inline-block; background:#f1f5f9; color:#475569; border:1px solid #cbd5e1; "
+            f"border-radius:5px; padding:1px 6px; margin:2px 0; font-size:0.76rem; font-weight:600;'>"
+            f"+{len(channels) - limit}</span>"
+        )
+    return (
+        f"<div style='font-size:0.82rem; color:#475569; margin-bottom:2px;'>Channels ({len(channels)})</div>"
+        f"<div style='display:flex; flex-wrap:wrap; align-items:center; line-height:1.2;'>{pills}</div>"
+    )
+
+
+def _format_channels_short(channels: list[str], limit: int = 5) -> str:
+    if not channels:
+        return "—"
+    if len(channels) <= limit:
+        return ", ".join(channels)
+    return ", ".join(channels[:limit]) + f" (+{len(channels) - limit})"
 
 
 # --------------------------------------------------------------------------- main
 def main() -> None:
-    cfg = sidebar()
+    cfg = sidebar_data_and_patient()
     info: RecordingInfo = cfg["info"]
     mtime = info.path.stat().st_mtime
 
@@ -516,33 +1121,140 @@ def main() -> None:
     channels = channel_selector(pool, compute_bipolar, positions)
 
     if not cfg["reviewer"]:
-        st.warning("Enter a reviewer name in the sidebar to start annotating.")
+        st.warning("Enter a reviewer name under **📂 Data** in the sidebar to start annotating.")
         st.stop()
 
-    cands = _candidates(recording, info.key, mtime, cfg["source"], cfg["n_cand"], cfg["seed"], cfg["win"])
-    n = len(cands)
-    if n == 0:
-        st.info("This recording has no candidate events for the selected source.")
-        st.stop()
     store_key = (str(cfg["ann_dir"]), recording.subject_id, recording.recording_id)
     if st.session_state.get("store_key") != store_key:
         st.session_state.store = AnnotationStore(recording.subject_id, recording.recording_id, cfg["ann_dir"])
         st.session_state.store_key = store_key
+        st.session_state.pinned_event = None
     store: AnnotationStore = st.session_state.store
     reviewer = cfg["reviewer"]
     done = labelled_ids(store, reviewer)
 
-    ctx = (store_key, reviewer, cfg["source"], cfg["n_cand"], cfg["seed"], cfg["win"])
+    # ---- candidate generation (incremental chunked detector or BIDS expert annotations)
+    scan_state: dict | None = None
+    det_cfg: DetectorConfig | None = None
+    can_scan_more = False
+
+    if cfg["source"] == SOURCE_EXPERT:
+        cands = _expert_candidates(recording, info.key, mtime, cfg["win"])
+    else:
+        if not cfg["det_signs"]:
+            st.warning("Enable at least one sign under **🎯 Candidates → ⚙️ Signs & scan options**.")
+            st.stop()
+        det_line = float(recording.line_freq) if recording.line_freq is not None else float(cfg["notch"] or 50.0)
+        det_cfg = DetectorConfig(
+            floor_score=0.20,
+            window_sec=cfg["win"],
+            bipolar=cfg["det_bipolar"],
+            line_freq=det_line,
+            use_multichannel_factor=cfg["det_use_mc"],
+            min_channels=cfg["det_min_ch"],
+            active_signs=cfg["det_signs"],
+            confidence_threshold=cfg["det_thr"],
+        )
+        start_sec = min(cfg["det_start_sec"], max(recording.duration_sec - 1.0, 0.0))
+        scan_key = (str(info.path), mtime, cfg["det_bipolar"], det_line, start_sec)
+        scan_state = _get_scan_state(scan_key, start_sec)
+
+        # Handle explicit scan buttons queued from the previous rerun or auto-scan triggers
+        action = st.session_state.pop("scan_action", None)
+        need_more = st.session_state.pop("need_scan_more", False)
+
+        if action == "full":
+            cands = scan_full_recording(recording, scan_state, det_cfg)
+        elif action == "step":
+            with st.spinner("Scanning next chunk…"):
+                cands = advance_scan(recording, scan_state, det_cfg, min_step_sec=cfg["det_step_sec"])
+        elif action == "step5":
+            with st.spinner("Scanning next 5 minutes…"):
+                cands = advance_scan(recording, scan_state, det_cfg, min_step_sec=300.0)
+        elif scan_state["scanned_until"] <= start_sec:
+            with st.spinner("Scanning for suspected IEDs…"):
+                cands = advance_scan(
+                    recording,
+                    scan_state,
+                    det_cfg,
+                    min_step_sec=min(cfg["det_step_sec"], recording.duration_sec - start_sec),
+                    target_min_events=1,
+                    max_scan_sec=300.0,
+                )
+        elif need_more and scan_state["scanned_until"] < recording.duration_sec:
+            prev_n = len(rescore_candidates(scan_state["raw_df"], det_cfg, apply_filters=True))
+            with st.spinner("Scanning forward for the next suspected IED…"):
+                cands = advance_scan(
+                    recording,
+                    scan_state,
+                    det_cfg,
+                    min_step_sec=cfg["det_step_sec"],
+                    target_min_events=prev_n + 1,
+                    max_scan_sec=300.0,
+                )
+            if len(cands) == prev_n:
+                st.session_state.flash = (
+                    f"No new suspects above threshold up to {scan_state['scanned_until']:.0f}s "
+                    "(click Scan further or lower the threshold)."
+                )
+        else:
+            cands = rescore_candidates(scan_state["raw_df"], det_cfg, apply_filters=True)
+
+        can_scan_more = scan_state["scanned_until"] < recording.duration_sec - 1e-3
+
+    # ---- reconcile current event when detector settings / preset change (before rendering header)
+    ctx = (store_key, reviewer, cfg["source"])
+    filter_sig = (
+        cfg["det_thr"],
+        cfg["det_min_ch"],
+        cfg["det_use_mc"],
+        cfg["det_signs"],
+        cfg["det_bipolar"],
+        cfg["win"],
+    )
+    prev_eid = st.session_state.get("current_event_id")
+    prev_onset = st.session_state.get("current_onset_sec")
+
     if st.session_state.get("ctx") != ctx:
         st.session_state.ctx = ctx
-        first = next_unlabelled(cands, done, -1)
+        st.session_state.filter_sig = filter_sig
+        st.session_state.pinned_event = None
+        first = next_unlabelled(cands, done, -1) if not cands.empty else None
         st.session_state.idx = first if first is not None else 0
-    st.session_state.idx = int(np.clip(st.session_state.idx, 0, n - 1))
-    idx = st.session_state.idx
-    ev = cands.iloc[idx]
+    elif st.session_state.get("filter_sig") != filter_sig:
+        # Detector settings / preset changed: stay on current event if still valid, else find the
+        # next valid event after its timestamp (scanning forward automatically if needed).
+        st.session_state.filter_sig = filter_sig
+        st.session_state.pinned_event = None
+        matches = cands.index[cands.event_id == prev_eid].tolist() if (prev_eid is not None and not cands.empty) else []
+        if matches:
+            st.session_state.idx = int(matches[0])
+        else:
+            anchor = float(prev_onset) if prev_onset is not None else 0.0
+            after = cands.index[cands.onset_sec >= anchor].tolist() if not cands.empty else []
+            if not after and scan_state is not None and det_cfg is not None and can_scan_more:
+                auto_limit = min(recording.duration_sec, float(scan_state["scanned_until"]) + 300.0)
+                with st.spinner("Current event filtered out — scanning forward for next valid suspect…"):
+                    while scan_state["scanned_until"] < auto_limit:
+                        cands = advance_scan(
+                            recording,
+                            scan_state,
+                            det_cfg,
+                            min_step_sec=cfg["det_step_sec"],
+                            max_scan_sec=cfg["det_step_sec"],
+                        )
+                        after = cands.index[cands.onset_sec >= anchor].tolist() if not cands.empty else []
+                        if after:
+                            break
+                    can_scan_more = scan_state["scanned_until"] < recording.duration_sec - 1e-3
+            if after:
+                st.session_state.idx = int(after[0])
+            elif not cands.empty:
+                st.session_state.idx = len(cands) - 1
+            else:
+                st.session_state.idx = 0
 
-    # ---- header
-    st.title("🧠 IED Annotator")
+    # ---- recording metadata & flash messages
     st.caption(
         f"**{info.key}** · {len(recording.ch_names)} channels · {recording.sfreq:g} Hz · "
         f"{recording.duration_sec:.1f} s · annotations → `{store.path}`"
@@ -550,19 +1262,77 @@ def main() -> None:
     if msg := st.session_state.pop("flash", None):
         st.success(msg)
 
-    reviewed = sum(eid in done for eid in cands.event_id)
-    st.progress(reviewed / n, text=f"Reviewed {reviewed} / {n} events")
+    # ---- detector scan horizon bar
+    if scan_state is not None:
+        sc = st.columns([3.2, 1.1, 1.1, 1.3])
+        scanned_pct = 100.0 * scan_state["scanned_until"] / max(recording.duration_sec, 1e-6)
+        sc[0].info(
+            f"Scanned **{scan_state['start_sec']:.0f}s – {scan_state['scanned_until']:.0f}s** / "
+            f"{recording.duration_sec:.0f}s ({scanned_pct:.0f}%) · "
+            f"**{len(cands)}** suspects shown ({len(scan_state['raw_df'])} raw peaks cached)"
+        )
+        if sc[1].button(f"⏩ +{int(cfg['det_step_sec'])}s", disabled=not can_scan_more, width="stretch"):
+            st.session_state.scan_action = "step"
+            st.rerun()
+        if sc[2].button("⏩ +5 min", disabled=not can_scan_more, width="stretch"):
+            st.session_state.scan_action = "step5"
+            st.rerun()
+        if sc[3].button("🔍 Scan full", disabled=not can_scan_more, width="stretch"):
+            st.session_state.scan_action = "full"
+            st.rerun()
 
-    current = done.get(ev.event_id)
-    m = st.columns([1, 1, 1, 2, 1, 1])
-    m[0].metric("Event", f"{idx + 1} / {n}")
+    n = len(cands)
+    pinned = st.session_state.get("pinned_event")
+    if n == 0 and pinned is None:
+        if can_scan_more:
+            st.info(
+                "No suspected IEDs passed the current threshold / min-channels in the scanned range so far. "
+                "Lower the **Confidence threshold**, reduce **Min co-active channels**, or click **⏩ Scan** above."
+            )
+        else:
+            st.info("This recording has no candidate events for the selected source and thresholds.")
+        st.stop()
+
+    if pinned is not None:
+        ev = pd.Series(pinned)
+        idx = int(np.clip(st.session_state.get("idx", 0), 0, max(n - 1, 0)))
+        pos_text = "📌 Saved / Visited"
+    else:
+        st.session_state.idx = int(np.clip(st.session_state.get("idx", 0), 0, n - 1))
+        idx = st.session_state.idx
+        ev = cands.iloc[idx]
+        pos_text = f"Event {idx + 1} / {n}" + ("+" if can_scan_more else "")
+
+    st.session_state.current_event_id = str(ev.event_id)
+    st.session_state.current_onset_sec = float(ev.onset_sec)
+    _record_visited(info.key, ev)
+
+    current = done.get(str(ev.event_id))
+
+    # ---- sticky patient (top-left) + color-coded confidence (top-right) bar
+    render_sticky_bar(info, ev, pos_text, current)
+
+    if n > 0:
+        reviewed = sum(eid in done for eid in cands.event_id)
+        st.progress(reviewed / n, text=f"Reviewed {reviewed} / {n} loaded events")
+
+    bg, border, fg, tier = _confidence_style(ev.confidence_score)
+    m = st.columns([0.9, 0.9, 0.9, 2.0, 1.25, 1.0])
+    m[0].metric("Event", pos_text.replace("Event ", ""))
     m[1].metric("Onset (s)", f"{ev.onset_sec:.3f}")
     m[2].metric("Duration (s)", f"{ev.duration_sec:.3f}")
-    m[3].metric("Channels", ", ".join(ev.channels) or "—")
-    m[4].metric("Confidence", f"{ev.confidence_score:.2f}")
+    m[3].markdown(_channels_pills_html(ev.channels), unsafe_allow_html=True)
+    m[4].markdown(
+        f"<div style='font-size:0.82rem; color:#475569; margin-bottom:2px;'>Confidence</div>"
+        f"<div style='display:inline-block; background:{bg}; border:1.5px solid {border}; color:{fg}; "
+        f"border-radius:8px; padding:4px 10px; font-weight:700; font-size:1.25rem; line-height:1.2;'>"
+        f"{ev.confidence_score:.2f} <span style='font-size:0.72rem; font-weight:600;'>{tier}</span></div>",
+        unsafe_allow_html=True,
+    )
     m[5].metric("Your label", f"{LABEL_ICONS[current]} {current}" if current else "—")
     if ev.description:
-        st.caption(f"Source annotation: **{ev.description}**")
+        extra_ch = f" · All channels: {', '.join(ev.channels)}" if len(ev.channels) > 5 else ""
+        st.caption(f"Detector / source details: **{ev.description}**{extra_ch}")
 
     # ---- plot (only the open tab is rendered, so the 3D view costs nothing while reviewing traces)
     tab_traces, tab_brain = st.tabs(["📈 Traces", "🧠 3D brain"], key="view_tab", on_change="rerun")
@@ -574,46 +1344,53 @@ def main() -> None:
             render_brain(info, electrodes, pool, channels, compute_bipolar, ev)
 
     # ---- annotation controls
+    ev_dict = {
+        "event_id": str(ev.event_id),
+        "subject_id": str(ev.subject_id),
+        "onset_sec": float(ev.onset_sec),
+        "duration_sec": float(ev.duration_sec),
+        "channels": list(ev.channels),
+    }
     notes_key = f"notes_{ev.event_id}"
     if notes_key not in st.session_state:
-        st.session_state[notes_key] = (store.get(ev.event_id, reviewer) or {}).get("notes", "") or ""
+        st.session_state[notes_key] = (store.get(str(ev.event_id), reviewer) or {}).get("notes", "") or ""
     st.text_input("Reviewer notes (saved with the next label)", key=notes_key)
 
-    c = st.columns([1, 1, 1, 1, 1, 0.8])
-    c[0].button("◀ Prev", key="btn_prev", shortcut="Left", on_click=go_to, args=(-1, n),
-                width="stretch", disabled=idx == 0)
+    c = st.columns([1, 1, 1, 1, 1.15, 0.8])
+    c[0].button("◀ Prev", key="btn_prev", shortcut="Left", on_click=go_to, args=(-1, n, False),
+                width="stretch", disabled=(n == 0 or (idx == 0 and pinned is None)))
     for col, label in zip(c[1:4], LABELS):
         col.button(
             f"{LABEL_ICONS[label]} {label}",
             key=f"btn_{label.lower().replace('-', '_')}",
             shortcut=LABEL_SHORTCUTS[label],
             on_click=apply_label,
-            args=(label, store, cands, reviewer),
+            args=(label, store, cands, ev_dict, reviewer, can_scan_more),
             type="primary" if label == current else "secondary",
             width="stretch",
         )
-    c[4].button("Next ▶", key="btn_next", shortcut="Right", on_click=go_to, args=(1, n),
-                width="stretch", disabled=idx >= n - 1)
-    c[5].button("✖ Clear label", key="btn_clear", on_click=clear_label, args=(store, ev.event_id, reviewer),
+    next_label = "Scan next ▶" if (idx >= n - 1 and can_scan_more and pinned is None) else "Next ▶"
+    c[4].button(next_label, key="btn_next", shortcut="Right", on_click=go_to, args=(1, n, can_scan_more),
+                width="stretch", disabled=(n == 0 or (idx >= n - 1 and not can_scan_more and pinned is None)))
+    c[5].button("✖ Clear label", key="btn_clear", on_click=clear_label, args=(store, str(ev.event_id), reviewer),
                 disabled=current is None, width="stretch")
 
     st.caption(
-        "**Shortcuts:** `1` IED · `2` Non-IED · `3` Uncertain (labels auto-advance to the next unannotated event) "
-        "· `←` / `→` previous / next event."
+        "**Shortcuts:** `1` IED · `2` Non-IED · `3` Uncertain (labels auto-advance to the next unannotated event, "
+        "scanning forward automatically on long recordings) · `←` / `→` previous / next event."
     )
 
-    # ---- navigation + review table
-    st.session_state.jump_sel = idx
+    # ---- navigation + review table (includes active candidates + previously saved & visited events)
+    jump_ids, extra_by_id, jump_labels = _build_jump_catalog(cands, store, reviewer, info.key)
+    if str(ev.event_id) in jump_ids:
+        st.session_state.jump_sel_id = str(ev.event_id)
     st.selectbox(
-        "Jump to event",
-        range(n),
-        key="jump_sel",
-        on_change=jump,
-        args=(n,),
-        format_func=lambda i: (
-            f"#{i + 1}  t={cands.onset_sec.iloc[i]:.2f}s  [{', '.join(cands.channels.iloc[i])}]  "
-            f"{LABEL_ICONS.get(done.get(cands.event_id.iloc[i]), '⚪')} {done.get(cands.event_id.iloc[i], 'unlabelled')}"
-        ),
+        "Jump to event (active + previously visited / saved)",
+        jump_ids,
+        key="jump_sel_id",
+        on_change=_on_jump,
+        args=(cands, extra_by_id),
+        format_func=lambda eid: jump_labels.get(eid, eid),
     )
 
     df = store.df

@@ -7,13 +7,14 @@ Any detector (e.g. the future majority-vote detector) only needs to subclass
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from ied_detector.data_loader import Recording
+from ied_detector.detector import DetectorConfig, rescore_candidates, scan_range
 
 CANDIDATE_COLUMNS = ["event_id", "subject_id", "onset_sec", "duration_sec", "channels", "confidence_score"]
 OPTIONAL_CANDIDATE_COLUMNS = ["description"]
@@ -139,3 +140,18 @@ class BidsEventsDisplayer(BaseEventDisplayer):
                 }
             )
         return self._finalize(rows)
+
+
+@dataclass
+class SuspectedIEDDisplayer(BaseEventDisplayer):
+    """Multi-sign & multi-channel high-recall IED candidate detector."""
+
+    config: DetectorConfig = field(default_factory=DetectorConfig)
+    tmin: float = 0.0
+    tmax: float | None = None
+    channels: list[str] | None = None
+    name: str = "msdet"
+
+    def get_candidates(self, recording: Recording) -> pd.DataFrame:
+        raw = scan_range(recording, tmin=self.tmin, tmax=self.tmax, cfg=self.config, channels=self.channels)
+        return rescore_candidates(raw, self.config, apply_filters=True)
