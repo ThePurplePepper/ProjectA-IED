@@ -31,6 +31,7 @@ from ied_detector.detector import (
     empty_candidates_df,
     rescore_candidates,
     scan_chunk,
+    score_events,
 )
 from ied_detector.displayer import BidsEventsDisplayer
 from ied_detector.signal_utils import (
@@ -290,9 +291,20 @@ def _load(path: str, mtime: float, subject_id: str, recording_id: str, loader_kw
     return load_recording(info, **dict(loader_kwargs))
 
 
-@st.cache_data(max_entries=16, show_spinner=False)
-def _expert_candidates(_recording: Recording, rec_key: str, mtime: float, window_sec: float) -> pd.DataFrame:
-    return BidsEventsDisplayer(window_sec=window_sec).get_candidates(_recording)
+@st.cache_data(max_entries=16, show_spinner="Scoring expert annotations with detector…")
+def _expert_candidates(
+    _recording: Recording,
+    rec_key: str,
+    mtime: float,
+    window_sec: float,
+    det_bipolar: bool,
+    det_line_freq: float,
+) -> pd.DataFrame:
+    gt = BidsEventsDisplayer(window_sec=window_sec).get_candidates(_recording)
+    if gt.empty:
+        return gt
+    cfg = DetectorConfig(window_sec=window_sec, bipolar=det_bipolar, line_freq=det_line_freq)
+    return score_events(_recording, gt, cfg=cfg)
 
 
 def _get_scan_state(scan_key: tuple, start_sec: float) -> dict:
@@ -630,6 +642,25 @@ def sidebar_data_and_patient() -> dict:
             else:
                 # Preserve any user choices stored in session state when collapsed
                 det_signs = [s for s in SIGN_NAMES if st.session_state.get(f"sign_cb_{s}", True)]
+        else:
+            st.caption(
+                "All expert-annotated events are shown regardless of threshold or min-channels. "
+                "Confidence is computed live by the v3 detector on each event's signal window."
+            )
+            det_montage = st.radio(
+                "Detector montage (for scoring)",
+                ["Monopolar", "Bipolar"],
+                horizontal=True,
+                key="expert_det_montage",
+            )
+            det_bipolar = det_montage == "Bipolar"
+            det_use_mc = st.toggle(
+                "Multi-channel confidence factor",
+                value=True,
+                key="expert_use_mc",
+                help="Compare detector confidence on real IEDs with vs. without the multi-channel factor.",
+            )
+            det_signs = [s for s in SIGN_NAMES if st.session_state.get(f"sign_cb_{s}", True)]
 
         win = float(st.number_input("Candidate window (s)", 0.05, 10.0, 0.3, step=0.05))
 
@@ -1138,13 +1169,22 @@ def main() -> None:
     det_cfg: DetectorConfig | None = None
     can_scan_more = False
 
+    det_line = float(recording.line_freq) if recording.line_freq is not None else float(cfg["notch"] or 50.0)
     if cfg["source"] == SOURCE_EXPERT:
-        cands = _expert_candidates(recording, info.key, mtime, cfg["win"])
+        raw_expert = _expert_candidates(recording, info.key, mtime, cfg["win"], cfg["det_bipolar"], det_line)
+        det_cfg = DetectorConfig(
+            window_sec=cfg["win"],
+            bipolar=cfg["det_bipolar"],
+            line_freq=det_line,
+            use_multichannel_factor=cfg["det_use_mc"],
+            active_signs=cfg["det_signs"] or SIGN_NAMES,
+        )
+        # Never filter out expert events by confidence_threshold or min_channels; only compute live scores.
+        cands = rescore_candidates(raw_expert, det_cfg, apply_filters=False, preserve_event_bounds=True)
     else:
         if not cfg["det_signs"]:
             st.warning("Enable at least one sign under **🎯 Candidates → ⚙️ Signs & scan options**.")
             st.stop()
-        det_line = float(recording.line_freq) if recording.line_freq is not None else float(cfg["notch"] or 50.0)
         det_cfg = DetectorConfig(
             floor_score=0.20,
             window_sec=cfg["win"],

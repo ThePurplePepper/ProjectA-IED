@@ -424,7 +424,77 @@ def _format_description(row: dict, active_signs: Sequence[str]) -> str:
         ch_note += f" ({row['n_same_shaft']} same-shaft)"
     if row.get("global_artifact", False):
         ch_note += " [global?]"
-    return f"{ch_note} | " + " ".join(parts)
+    det_str = f"{ch_note} | " + " ".join(parts)
+    src = str(row.get("source_description", "") or "").strip()
+    return f"{src} · Detector: {det_str}" if src else det_str
+
+
+def _extract_peak_features(
+    p: int,
+    x_valid: np.ndarray,
+    x_hf: np.ndarray,
+    iso_map: np.ndarray,
+    sign_maps: dict[str, np.ndarray],
+    combined: np.ndarray,
+    valid_names: list[str],
+    shafts: list[str],
+    fs: float,
+    cfg: DetectorConfig,
+) -> dict:
+    """Compute per-sign and multi-channel features at sample index ``p`` inside a preprocessed chunk."""
+    cont_signs = ("wavelet", "tkeo", "amp_slope", "broadband")
+    n_valid = len(valid_names)
+    coinc_half = max(int(round(cfg.coincidence_sec * fs)), 1)
+    lo = max(0, int(p) - coinc_half)
+    hi = min(combined.shape[1], int(p) + coinc_half + 1)
+
+    ch_peaks = combined[:, lo:hi].max(axis=1)
+    all_order = np.argsort(ch_peaks)[::-1]
+    best_ch_idx = int(all_order[0])
+    s1 = float(ch_peaks[best_ch_idx])
+    s2 = float(ch_peaks[all_order[1]]) if n_valid > 1 else 0.0
+
+    sh0 = shafts[best_ch_idx]
+    same_sh = [float(ch_peaks[j]) for j in range(n_valid) if j != best_ch_idx and shafts[j] == sh0]
+    s_same_sh = max(same_sh) if same_sh else s2
+
+    coactive_mask = ch_peaks >= min(cfg.coactive_score, s1)
+    coactive_idx = np.flatnonzero(coactive_mask)
+    if len(coactive_idx) == 0:
+        coactive_idx = np.array([best_ch_idx], dtype=int)
+    order = coactive_idx[np.argsort(ch_peaks[coactive_idx])[::-1]]
+    ev_channels = [valid_names[i] for i in order]
+    n_ch = len(ev_channels)
+
+    shaft_counts: dict[str, int] = {}
+    for i in order:
+        sh = shafts[i]
+        shaft_counts[sh] = shaft_counts.get(sh, 0) + 1
+    n_same_shaft = max(shaft_counts.values()) if shaft_counts else 0
+
+    s_vals: dict[str, float] = {}
+    for s in cont_signs:
+        ch_s = sign_maps[s][:, lo:hi].max(axis=1)
+        s_top1 = float(ch_s[order[0]])
+        s_top2 = float(ch_s[order[1]]) if len(order) > 1 else (float(np.sort(ch_s)[-2]) if n_valid > 1 else s_top1)
+        s_vals[s] = 0.65 * s_top1 + 0.35 * s_top2
+    s_vals["transient"] = _transient_sign(x_valid, x_hf, iso_map, all_order, int(p), lo, hi, fs)
+
+    is_global = (n_valid >= cfg.global_artifact_min_channels) and (
+        (n_ch / max(n_valid, 1)) >= cfg.global_artifact_frac
+    )
+    return {
+        "det_channels": ev_channels,
+        "base_score": round(s1, 4),
+        "s1_score": round(s1, 4),
+        "s2_score": round(s2, 4),
+        "s_same_shaft": round(s_same_sh, 4),
+        "n_channels": int(n_ch),
+        "n_valid_channels": int(n_valid),
+        "n_same_shaft": int(n_same_shaft),
+        "global_artifact": bool(is_global),
+        **{f"sign_{s}": round(s_vals[s], 4) for s in SIGN_NAMES},
+    }
 
 
 def make_event_id(recording_id: str, peak_sec: float, prefix: str = "msdet") -> str:
@@ -482,54 +552,15 @@ def scan_chunk(
     if len(peaks) == 0:
         return empty_candidates_df()
 
-    coinc_half = max(int(round(cfg.coincidence_sec * fs)), 1)
     shafts = [shaft_of(c) for c in valid_names]
     rows: list[dict] = []
     for p in peaks:
-        lo = max(0, int(p) - coinc_half)
-        hi = min(combined.shape[1], int(p) + coinc_half + 1)
-
-        ch_peaks = combined[:, lo:hi].max(axis=1)
-        all_order = np.argsort(ch_peaks)[::-1]
-        best_ch_idx = int(all_order[0])
-        s1 = float(ch_peaks[best_ch_idx])
-        s2 = float(ch_peaks[all_order[1]]) if n_valid > 1 else 0.0
-
-        # Strongest same-shaft neighbor of the primary channel
-        sh0 = shafts[best_ch_idx]
-        same_sh = [float(ch_peaks[j]) for j in range(n_valid) if j != best_ch_idx and shafts[j] == sh0]
-        s_same_sh = max(same_sh) if same_sh else s2
-
-        # Two-tier hysteresis co-activation: channels crossing coactive_score within ±coincidence_sec
-        coactive_mask = ch_peaks >= min(cfg.coactive_score, s1)
-        coactive_idx = np.flatnonzero(coactive_mask)
-        if len(coactive_idx) == 0:
-            coactive_idx = np.array([best_ch_idx], dtype=int)
-        order = coactive_idx[np.argsort(ch_peaks[coactive_idx])[::-1]]
-        ev_channels = [valid_names[i] for i in order]
-        n_ch = len(ev_channels)
-
-        shaft_counts: dict[str, int] = {}
-        for i in order:
-            sh = shafts[i]
-            shaft_counts[sh] = shaft_counts.get(sh, 0) + 1
-        n_same_shaft = max(shaft_counts.values()) if shaft_counts else 0
-
-        # Per-sign scores across triggered channels (blend 1st + 2nd channel)
-        s_vals: dict[str, float] = {}
-        for s in cont_signs:
-            ch_s = sign_maps[s][:, lo:hi].max(axis=1)
-            s_top1 = float(ch_s[order[0]])
-            s_top2 = float(ch_s[order[1]]) if len(order) > 1 else (float(np.sort(ch_s)[-2]) if n_valid > 1 else s_top1)
-            s_vals[s] = 0.65 * s_top1 + 0.35 * s_top2
-        s_vals["transient"] = _transient_sign(x_valid, x_hf, iso_map, all_order, int(p), lo, hi, fs)
-
+        feats = _extract_peak_features(
+            int(p), x_valid, x_hf, iso_map, sign_maps, combined, valid_names, shafts, fs, cfg
+        )
+        ev_channels = feats.pop("det_channels")
         peak_sec = pad_lo + float(p) / fs
         onset_sec = min(max(peak_sec - cfg.window_sec / 2.0, 0.0), max(recording.duration_sec - cfg.window_sec, 0.0))
-        is_global = (n_valid >= cfg.global_artifact_min_channels) and (
-            (n_ch / max(n_valid, 1)) >= cfg.global_artifact_frac
-        )
-
         row = {
             "event_id": make_event_id(recording.recording_id, peak_sec),
             "subject_id": recording.subject_id,
@@ -539,20 +570,110 @@ def scan_chunk(
             "confidence_score": 0.0,
             "description": "",
             "peak_sec": round(peak_sec, 4),
-            "base_score": round(s1, 4),
-            "s1_score": round(s1, 4),
-            "s2_score": round(s2, 4),
-            "s_same_shaft": round(s_same_sh, 4),
-            "n_channels": int(n_ch),
-            "n_valid_channels": int(n_valid),
-            "n_same_shaft": int(n_same_shaft),
-            "global_artifact": bool(is_global),
-            **{f"sign_{s}": round(s_vals[s], 4) for s in SIGN_NAMES},
+            **feats,
         }
         rows.append(row)
 
     df = pd.DataFrame(rows)
     return rescore_candidates(df, cfg, apply_filters=False)
+
+
+def score_events(
+    recording: Recording,
+    events_df: pd.DataFrame,
+    cfg: DetectorConfig | None = None,
+    *,
+    eval_half_sec: float = 0.25,
+    channels: list[str] | None = None,
+) -> pd.DataFrame:
+    """Evaluate the v3 detector on an existing event table (e.g. BIDS expert annotations).
+
+    Never drops events regardless of ``confidence_threshold`` or ``min_channels``. Each event's
+    original ``event_id``, ``onset_sec``, ``duration_sec``, and ``channels`` are preserved while
+    populating its real detector confidence score and per-sign features (allowing instant live
+    re-scoring via ``rescore_candidates(..., apply_filters=False, preserve_event_bounds=True)``).
+    """
+    if events_df.empty:
+        return events_df.copy()
+
+    cfg = cfg or DetectorConfig()
+    out_rows: dict[int, dict] = {}
+    centers = (events_df["onset_sec"].to_numpy(dtype=np.float64) + events_df["duration_sec"].to_numpy(dtype=np.float64) / 2.0)
+
+    # Group events by chunk so each 30 s chunk is preprocessed & sign-mapped only once.
+    chunk_groups: dict[int, list[int]] = {}
+    for row_idx, tc in enumerate(centers):
+        cid = int(max(0.0, tc) // cfg.chunk_sec)
+        chunk_groups.setdefault(cid, []).append(row_idx)
+
+    cont_signs = ("wavelet", "tkeo", "amp_slope", "broadband")
+    for cid, indices in sorted(chunk_groups.items()):
+        tmin = cid * cfg.chunk_sec
+        tmax = min((cid + 1) * cfg.chunk_sec, float(recording.duration_sec))
+        pad_lo = max(0.0, tmin - cfg.margin_sec)
+        pad_hi = min(float(recording.duration_sec), tmax + cfg.margin_sec)
+        _, raw, ch_names = recording.get_window(pad_lo, pad_hi, channels=channels)
+        x, names, fs, valid = _preprocess_chunk(raw, ch_names, recording.sfreq, cfg, recording.line_freq)
+        n_valid = int(valid.sum())
+        if n_valid == 0 or x.shape[1] < 16:
+            for row_idx in indices:
+                ev = events_df.iloc[row_idx]
+                out_rows[row_idx] = {
+                    **ev.to_dict(),
+                    "source_description": str(ev.get("description", "")),
+                    "confidence_score": 0.0,
+                    "peak_sec": float(centers[row_idx]),
+                    "base_score": 0.0,
+                    "s1_score": 0.0,
+                    "s2_score": 0.0,
+                    "s_same_shaft": 0.0,
+                    "n_channels": 0,
+                    "n_valid_channels": 0,
+                    "n_same_shaft": 0,
+                    "global_artifact": False,
+                    **{f"sign_{s}": 0.0 for s in SIGN_NAMES},
+                }
+            continue
+
+        valid_idx = np.flatnonzero(valid)
+        x_valid = x[valid_idx]
+        valid_names = [names[i] for i in valid_idx]
+        shafts = [shaft_of(c) for c in valid_names]
+        sign_maps, x_hf, iso_map = _compute_sign_maps(x_valid, fs, cfg)
+        combined = _combine_signs(sign_maps, cont_signs, cfg.sign_weights())
+        max_env = combined.max(axis=0)
+        eval_half = max(int(round(eval_half_sec * fs)), 1)
+
+        for row_idx in indices:
+            ev = events_df.iloc[row_idx]
+            tc = float(centers[row_idx])
+            center_i = int(round((tc - pad_lo) * fs))
+            lo_i = max(0, center_i - eval_half)
+            hi_i = min(combined.shape[1], center_i + eval_half + 1)
+            if hi_i <= lo_i:
+                p = int(np.clip(center_i, 0, combined.shape[1] - 1))
+            else:
+                p = lo_i + int(np.argmax(max_env[lo_i:hi_i]))
+
+            feats = _extract_peak_features(
+                p, x_valid, x_hf, iso_map, sign_maps, combined, valid_names, shafts, fs, cfg
+            )
+            feats.pop("det_channels", None)
+            out_rows[row_idx] = {
+                "event_id": str(ev["event_id"]),
+                "subject_id": str(ev["subject_id"]),
+                "onset_sec": float(ev["onset_sec"]),
+                "duration_sec": float(ev["duration_sec"]),
+                "channels": list(ev["channels"]),
+                "confidence_score": 0.0,
+                "description": "",
+                "source_description": str(ev.get("description", "")),
+                "peak_sec": round(pad_lo + float(p) / fs, 4),
+                **feats,
+            }
+
+    scored_df = pd.DataFrame([out_rows[i] for i in range(len(events_df))])
+    return rescore_candidates(scored_df, cfg, apply_filters=False, preserve_event_bounds=True)
 
 
 RAW_CANDIDATE_COLUMNS = [
@@ -602,6 +723,7 @@ def rescore_candidates(
     cfg: DetectorConfig,
     *,
     apply_filters: bool = True,
+    preserve_event_bounds: bool = False,
 ) -> pd.DataFrame:
     """Recompute calibrated confidence scores from cached per-sign & spatial stats and apply filters.
 
@@ -681,7 +803,7 @@ def rescore_candidates(
     df["base_score"] = np.round(raw_conf, 4)
     df["confidence_score"] = np.round(conf, 3)
 
-    if "peak_sec" in df.columns:
+    if "peak_sec" in df.columns and not preserve_event_bounds:
         df["duration_sec"] = float(cfg.window_sec)
         df["onset_sec"] = np.round(np.maximum(df["peak_sec"].to_numpy(dtype=np.float64) - cfg.window_sec / 2.0, 0.0), 4)
 

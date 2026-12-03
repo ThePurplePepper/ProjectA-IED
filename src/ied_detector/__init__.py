@@ -21,6 +21,7 @@ from ied_detector.detector import (
     rescore_candidates,
     scan_chunk,
     scan_range,
+    score_events,
 )
 from ied_detector.displayer import (
     CANDIDATE_COLUMNS,
@@ -71,4 +72,5 @@ __all__ = [
     "rescore_candidates",
     "scan_chunk",
     "scan_range",
+    "score_events",
 ]
