@@ -76,25 +76,25 @@ LABEL_SHORTCUTS = {"IED": "1", "Non-IED": "2", "Uncertain": "3"}
 SOURCE_DETECTOR = "Suspected IEDs (Multi-Sign Detector)"
 SOURCE_EXPERT = "Expert annotations (BIDS events)"
 DETECTOR_PRESETS: dict[str, tuple[float, int] | None] = {
-    "Max Recall (0.55)": (0.55, 2),
-    "High Recall (0.60)": (0.60, 2),
-    "Balanced (0.70)": (0.70, 2),
-    "Strict (0.80)": (0.80, 2),
-    "Ultra-Strict (0.85)": (0.85, 2),
+    "Max Recall (0.55)": (0.55, 1),
+    "High Recall (0.60)": (0.60, 1),
+    "Balanced (0.70)": (0.70, 1),
+    "Strict (0.80)": (0.80, 1),
+    "Ultra-Strict (0.85)": (0.85, 1),
     "Custom": None,
 }
-# Exact 25-subject BIDS benchmark stats (76.7 min, 853 expert IEDs, Mode 3: min_ch>=2 + MC consensus, +/-0.25s).
+# Exact v4 25-subject BIDS benchmark stats (76.7 min, 853 expert IEDs, smooth spatial locality, +/-0.25s).
 BIDS_BENCHMARK_STATS: dict[float, dict[str, float]] = {
-    0.35: dict(rec=0.966, rec50=0.989, subj=0.971, prec=0.065, f1=0.122, tp_m=10.7, fp_m=154.6, tp_fp=0.07, fp_tp=14.40),
-    0.45: dict(rec=0.955, rec50=0.978, subj=0.964, prec=0.089, f1=0.162, tp_m=10.6, fp_m=109.1, tp_fp=0.10, fp_tp=10.27),
-    0.50: dict(rec=0.938, rec50=0.960, subj=0.955, prec=0.108, f1=0.194, tp_m=10.4, fp_m=86.1, tp_fp=0.12, fp_tp=8.25),
-    0.55: dict(rec=0.920, rec50=0.947, subj=0.943, prec=0.138, f1=0.239, tp_m=10.2, fp_m=64.1, tp_fp=0.16, fp_tp=6.26),
-    0.60: dict(rec=0.898, rec50=0.918, subj=0.933, prec=0.174, f1=0.292, tp_m=10.0, fp_m=47.3, tp_fp=0.21, fp_tp=4.74),
-    0.65: dict(rec=0.875, rec50=0.891, subj=0.901, prec=0.221, f1=0.352, tp_m=9.7, fp_m=34.3, tp_fp=0.28, fp_tp=3.53),
-    0.70: dict(rec=0.849, rec50=0.860, subj=0.880, prec=0.281, f1=0.423, tp_m=9.4, fp_m=24.1, tp_fp=0.39, fp_tp=2.55),
-    0.75: dict(rec=0.811, rec50=0.819, subj=0.849, prec=0.355, f1=0.494, tp_m=9.0, fp_m=16.4, tp_fp=0.55, fp_tp=1.82),
-    0.80: dict(rec=0.760, rec50=0.767, subj=0.794, prec=0.473, f1=0.583, tp_m=8.4, fp_m=9.4, tp_fp=0.90, fp_tp=1.11),
-    0.85: dict(rec=0.680, rec50=0.687, subj=0.670, prec=0.637, f1=0.658, tp_m=7.6, fp_m=4.3, tp_fp=1.76, fp_tp=0.57),
+    0.35: dict(rec=0.970, rec50=0.988, subj=0.981, prec=0.077, f1=0.143, tp_m=10.8, fp_m=128.4, tp_fp=0.08, fp_tp=11.91),
+    0.45: dict(rec=0.952, rec50=0.973, subj=0.973, prec=0.110, f1=0.197, tp_m=10.6, fp_m=85.7, tp_fp=0.12, fp_tp=8.10),
+    0.50: dict(rec=0.937, rec50=0.965, subj=0.967, prec=0.134, f1=0.235, tp_m=10.4, fp_m=67.2, tp_fp=0.15, fp_tp=6.45),
+    0.55: dict(rec=0.919, rec50=0.943, subj=0.953, prec=0.164, f1=0.278, tp_m=10.2, fp_m=52.3, tp_fp=0.20, fp_tp=5.11),
+    0.60: dict(rec=0.897, rec50=0.916, subj=0.937, prec=0.199, f1=0.326, tp_m=10.0, fp_m=40.1, tp_fp=0.25, fp_tp=4.02),
+    0.65: dict(rec=0.876, rec50=0.893, subj=0.918, prec=0.245, f1=0.383, tp_m=9.7, fp_m=30.0, tp_fp=0.32, fp_tp=3.08),
+    0.70: dict(rec=0.851, rec50=0.864, subj=0.902, prec=0.303, f1=0.447, tp_m=9.5, fp_m=21.8, tp_fp=0.43, fp_tp=2.30),
+    0.75: dict(rec=0.802, rec50=0.818, subj=0.863, prec=0.367, f1=0.504, tp_m=8.9, fp_m=15.4, tp_fp=0.58, fp_tp=1.72),
+    0.80: dict(rec=0.756, rec50=0.770, subj=0.811, prec=0.465, f1=0.576, tp_m=8.4, fp_m=9.7, tp_fp=0.87, fp_tp=1.15),
+    0.85: dict(rec=0.680, rec50=0.691, subj=0.697, prec=0.614, f1=0.645, tp_m=7.6, fp_m=4.8, tp_fp=1.59, fp_tp=0.63),
 }
 
 st.set_page_config(page_title="IED Annotator", page_icon="🧠", layout="wide")
@@ -438,7 +438,7 @@ def _apply_preset() -> None:
 def _sync_preset_from_sliders() -> None:
     cur = (
         round(float(st.session_state.get("det_thr_slider", 0.60)), 2),
-        int(st.session_state.get("det_min_ch_slider", 2)),
+        int(st.session_state.get("det_min_ch_slider", 1)),
     )
     matched = next((name for name, vals in DETECTOR_PRESETS.items() if vals == cur), "Custom")
     st.session_state.det_preset = matched
@@ -449,7 +449,7 @@ def _render_preset_stats(thr: float, min_ch: int) -> None:
     nearest_thr = min(BIDS_BENCHMARK_STATS, key=lambda t: abs(t - thr))
     s = BIDS_BENCHMARK_STATS[nearest_thr]
     approx_note = f" (nearest benchmark: {nearest_thr:.2f})" if abs(nearest_thr - thr) > 0.005 else ""
-    ch_note = " · benchmarked at min_ch ≥ 2" if min_ch != 2 else ""
+    ch_note = " · benchmarked with smooth spatial locality (min_ch=1)" if min_ch != 1 else ""
     ratio_str = f"{s['tp_fp']:.2f} : 1" if s["tp_fp"] >= 1.0 else f"1 : {s['fp_tp']:.2f}"
     st.markdown(
         f"""
@@ -723,7 +723,7 @@ def sidebar_data_and_patient() -> dict:
             if "det_thr_slider" not in st.session_state:
                 st.session_state.det_thr_slider = 0.60
             if "det_min_ch_slider" not in st.session_state:
-                st.session_state.det_min_ch_slider = 2
+                st.session_state.det_min_ch_slider = 1
             if "det_preset" not in st.session_state or st.session_state.det_preset not in DETECTOR_PRESETS:
                 st.session_state.det_preset = "High Recall (0.60)"
             st.selectbox(
@@ -798,7 +798,7 @@ def sidebar_data_and_patient() -> dict:
         else:
             st.caption(
                 "All expert-annotated events are shown regardless of threshold or min-channels. "
-                "Confidence is computed live by the v3 detector on each event's signal window."
+                "Confidence is computed live by the v4 spatially-local detector on each event's signal window."
             )
             det_montage = st.radio(
                 "Detector montage (for scoring)",
@@ -940,14 +940,55 @@ def is_event_trace(name: str, event_channels: set[str]) -> bool:
     return parts is not None and any(p in event_channels for p in parts)
 
 
+def _get_channel_scores(event: pd.Series) -> dict[str, float]:
+    """Return ``{channel: score}`` from an event row if present and valid."""
+    val = event.get("channel_scores", None) if hasattr(event, "get") else None
+    if isinstance(val, dict) and val:
+        return {str(k): float(v) for k, v in val.items() if v is not None}
+    return {}
+
+
+def _channel_intensity_style(
+    name: str,
+    event_channels: set[str],
+    channel_scores: dict[str, float],
+) -> tuple[str, float, float | None, str | None, str, str, str]:
+    """Return ``(line_color, line_width, score, tier, pill_bg, pill_border, pill_fg)`` for a trace."""
+    if not is_event_trace(name, event_channels):
+        return TRACE_COLOR, 0.9, None, None, "#f1f5f9", "#cbd5e1", "#334155"
+    if not channel_scores:
+        return EVENT_COLOR, 1.4, None, "Event", "#fef2f2", "#fecaca", "#991b1b"
+
+    if name in channel_scores:
+        sc = float(channel_scores[name])
+    else:
+        parts = bipolar_parts(name)
+        sc = max((float(channel_scores[p]) for p in (parts or ()) if p in channel_scores), default=0.0)
+    s_max = max(channel_scores.values()) if channel_scores else 1.0
+    rel = sc / max(s_max, 1e-6)
+    if rel >= 0.85:
+        return "#b91c1c", 2.1, sc, "Primary", "#fee2e2", "#dc2626", "#7f1d1d"
+    if rel >= 0.68:
+        return "#ea580c", 1.5, sc, "Strong", "#ffedd5", "#f97316", "#9a3412"
+    return "#d97706", 1.15, sc, "Mild", "#fef3c7", "#f59e0b", "#92400e"
+
+
 def build_figure(times, data, raw, names, event: pd.Series, cfg: dict) -> go.Figure:
     offset_step = TRACE_SPACING_STD * robust_scale(data)
     event_channels = set(event.channels)
+    channel_scores = _get_channel_scores(event)
     offsets = -np.arange(len(names)) * offset_step
     overlay = cfg["overlay_raw"] and (cfg["bandpass"] or cfg["notch"])
     fig = go.Figure()
+    tick_labels: list[str] = []
     for name, trace, raw_trace, off in zip(names, data, raw, offsets):
-        hl = is_event_trace(name, event_channels)
+        col, width, ch_sc, tier, *_ = _channel_intensity_style(name, event_channels, channel_scores)
+        if tier is None:
+            tick_labels.append(name)
+        elif tier in ("Primary", "Strong", "Event"):
+            tick_labels.append(f"<span style='color:{col}'><b>{name}</b></span>")
+        else:
+            tick_labels.append(f"<span style='color:{col}'>{name}</span>")
         if overlay:
             fig.add_trace(
                 go.Scattergl(
@@ -963,6 +1004,7 @@ def build_figure(times, data, raw, names, event: pd.Series, cfg: dict) -> go.Fig
                     "amp = %{customdata:.2f}<extra></extra>",
                 )
             )
+        score_note = f"<br>channel score = {ch_sc:.2f} ({tier})" if ch_sc is not None and tier else ""
         fig.add_trace(
             go.Scattergl(
                 x=times,
@@ -971,8 +1013,12 @@ def build_figure(times, data, raw, names, event: pd.Series, cfg: dict) -> go.Fig
                 name=name,
                 legendgroup=name,
                 mode="lines",
-                line=dict(width=1.4 if hl else 0.9, color=EVENT_COLOR if hl else TRACE_COLOR),
-                hovertemplate="<b>%{fullData.name}</b><br>t = %{x:.4f} s<br>amp = %{customdata:.2f}<extra></extra>",
+                line=dict(width=width, color=col),
+                hovertemplate=(
+                    "<b>%{fullData.name}</b>"
+                    + score_note
+                    + "<br>t = %{x:.4f} s<br>amp = %{customdata:.2f}<extra></extra>"
+                ),
             )
         )
     fig.add_vrect(
@@ -995,10 +1041,7 @@ def build_figure(times, data, raw, names, event: pd.Series, cfg: dict) -> go.Fig
         xaxis=dict(title="Time (s)", showgrid=True, gridcolor="#eee", zeroline=False),
         yaxis=dict(
             tickvals=offsets,
-            ticktext=[
-                f"<span style='color:{EVENT_COLOR}'><b>{n}</b></span>" if is_event_trace(n, event_channels) else n
-                for n in names
-            ],
+            ticktext=tick_labels,
             # Explicit y-range keeps topmost/bottommost channel labels visible (and traces stationary)
             # when toggled off via clicking the left y-axis.
             range=[float(offsets[-1] - 0.85 * offset_step), float(offsets[0] + 0.85 * offset_step)]
@@ -1011,15 +1054,22 @@ def build_figure(times, data, raw, names, event: pd.Series, cfg: dict) -> go.Fig
     return fig
 
 
-def plot_caption(sfreq: float, raw: np.ndarray, cfg: dict, compute_bipolar: bool) -> str:
+def plot_caption(sfreq: float, raw: np.ndarray, cfg: dict, compute_bipolar: bool, has_intensity: bool = False) -> str:
     """Legend for colours/montage plus how much the display filters can change this window."""
     montage = (
         "computed adjacent-contact bipolar" if compute_bipolar
         else "bipolar channels stored in the file" if cfg["bipolar"]
         else "monopolar contacts"
     )
+    if has_intensity:
+        color_legend = (
+            ":red[**Deep red (thick)**] = primary peak channel · "
+            ":orange[**orange**] = strong secondary · **amber** = mild local co-activation"
+        )
+    else:
+        color_legend = ":red[**Red**] = channels listed for this candidate (bipolar traces are red if either contact is listed)"
     text = (
-        ":red[**Red**] = channels listed for this candidate (bipolar traces are red if either contact is listed); "
+        f"{color_legend}; "
         ":orange[orange band] = candidate window · **Click any channel name on the left y-axis to toggle it on/off.** "
         f"Montage: {montage}."
     )
@@ -1049,7 +1099,7 @@ def render_traces(recording: Recording, ev: pd.Series, channels: list[str], comp
         width="stretch",
         config={"scrollZoom": True, "displaylogo": False},
     )
-    st.caption(plot_caption(recording.sfreq, raw, cfg, compute_bipolar))
+    st.caption(plot_caption(recording.sfreq, raw, cfg, compute_bipolar, has_intensity=bool(_get_channel_scores(ev))))
 
 
 def displayed_names(channels: list[str], compute_bipolar: bool) -> list[str]:
@@ -1194,6 +1244,7 @@ def _record_visited(rec_key: str, ev: pd.Series) -> None:
         "onset_sec": float(ev.onset_sec),
         "duration_sec": float(ev.duration_sec),
         "channels": list(ev.channels),
+        "channel_scores": _get_channel_scores(ev),
         "confidence_score": float(ev.confidence_score),
         "description": str(ev.get("description", "")),
     }
@@ -1258,19 +1309,31 @@ def _build_jump_catalog(
     return option_ids, extra_by_id, labels
 
 
-def _channels_pills_html(channels: list[str], limit: int = 6) -> str:
+def _channels_pills_html(
+    channels: list[str],
+    channel_scores: dict[str, float] | None = None,
+    limit: int = 6,
+) -> str:
     if not channels:
         return "<span style='color:#64748b; font-size:0.85rem;'>—</span>"
+    scores = channel_scores or {}
+    ev_set = set(channels)
     shown = channels[:limit]
-    pills = "".join(
-        f"<span style='display:inline-block; background:#fef2f2; color:#991b1b; border:1px solid #fecaca; "
-        f"border-radius:5px; padding:1px 6px; margin:2px 3px 2px 0; font-size:0.78rem; font-weight:600;'>{c}</span>"
-        for c in shown
-    )
+    pill_parts: list[str] = []
+    for c in shown:
+        _, _, sc, tier, bg, border, fg = _channel_intensity_style(c, ev_set, scores)
+        sc_txt = f" <span style='opacity:0.78; font-weight:500;'>{sc:.2f}</span>" if sc is not None else ""
+        title_attr = f" title='{tier} ({sc:.2f})'" if sc is not None and tier else ""
+        pill_parts.append(
+            f"<span{title_attr} style='display:inline-block; background:{bg}; color:{fg}; border:1px solid {border}; "
+            f"border-radius:5px; padding:1px 6px; margin:2px 3px 2px 0; font-size:0.76rem; font-weight:600;'>"
+            f"{c}{sc_txt}</span>"
+        )
+    pills = "".join(pill_parts)
     if len(channels) > limit:
         pills += (
             f"<span style='display:inline-block; background:#f1f5f9; color:#475569; border:1px solid #cbd5e1; "
-            f"border-radius:5px; padding:1px 6px; margin:2px 0; font-size:0.76rem; font-weight:600;'>"
+            f"border-radius:5px; padding:1px 6px; margin:2px 0; font-size:0.74rem; font-weight:600;'>"
             f"+{len(channels) - limit}</span>"
         )
     return (
@@ -1514,7 +1577,7 @@ def main() -> None:
     m[0].metric("Event", pos_text.replace("Event ", ""))
     m[1].metric("Onset (s)", f"{ev.onset_sec:.3f}")
     m[2].metric("Duration (s)", f"{ev.duration_sec:.3f}")
-    m[3].markdown(_channels_pills_html(ev.channels), unsafe_allow_html=True)
+    m[3].markdown(_channels_pills_html(ev.channels, _get_channel_scores(ev)), unsafe_allow_html=True)
     m[4].markdown(
         f"<div style='font-size:0.82rem; color:#475569; margin-bottom:2px;'>Confidence</div>"
         f"<div style='display:inline-block; background:{bg}; border:1.5px solid {border}; color:{fg}; "

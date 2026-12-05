@@ -1,12 +1,12 @@
-"""High-recall multi-sign & multi-channel IED candidate detector (v3).
+"""High-recall multi-sign & spatially-local multi-channel IED candidate detector (v4).
 
 Unsupervised, zero-training Stage-1 candidate proposer grounded in:
 - Falach et al. (2024): peak-to-peak amplitude, subband Teager-Kaiser energy (TKEO),
   slope/sharpness, kurtosis, and broadband spectral entropy.
 - Quon et al. / AiED (2022) & Janca et al. (2015): multi-scale spike wavelet matching
   (35-140 ms), 10-60 Hz & 4-45 Hz log-envelope modeling, and broadband perturbation.
-- Antoniades et al. (2017): continuous multi-channel co-activation (2nd-strongest channel
-  and same-shaft neighbor strength), same-shaft preference on large arrays, and N-channel
+- Antoniades et al. (2017): spatially-local multi-channel co-activation (3D MNI distance
+  or same-shaft contact spacing), relative-prominence channel membership, and N-channel
   extreme-value correction.
 
 Processing runs chunk-by-chunk (e.g. 30 s aligned with parquet row groups) with internal
@@ -16,6 +16,8 @@ decimation to ~250-256 Hz so multi-hour 4096 Hz recordings stay fast and low-mem
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 from typing import Callable, Sequence
 
 import numpy as np
@@ -23,7 +25,8 @@ import pandas as pd
 from scipy import fft, ndimage, signal, stats
 
 from ied_detector.data_loader import Recording
-from ied_detector.signal_utils import bandpass, is_bipolar_name, notch, shaft_of, to_bipolar
+from ied_detector.signal_utils import bandpass, bipolar_parts, is_bipolar_name, notch, shaft_of, split_contact, to_bipolar
+from ied_detector.spatial import channel_positions, load_electrodes
 
 SIGN_NAMES: tuple[str, ...] = ("wavelet", "tkeo", "amp_slope", "broadband", "transient")
 SIGN_LABELS: dict[str, str] = {
@@ -76,17 +79,34 @@ class DetectorConfig:
     tkeo_log_slope: float = 0.85
     broadband_sigmoid_slope: float = 1.15
 
-    # Peak extraction & cross-channel co-activation
+    # Peak extraction & spatially-local cross-channel co-activation
     floor_score: float = 0.20
-    coactive_score: float = 0.35
+    coactive_score: float = 0.36
+    coactive_large_score: float = 0.44
+    coactive_rel_frac: float = 0.42
+    coactive_large_rel_frac: float = 0.50
+    coactive_bg_margin: float = 0.12
+    coactive_bg_min_array: int = 16
     coincidence_sec: float = 0.07
     merge_window_sec: float = 0.20
     window_sec: float = 0.30
 
+    # Spatial locality kernel (3D MNI mm when available; shaft + contact spacing fallback)
+    use_spatial_locality: bool = True
+    locality_sigma_mm: float = 22.0
+    locality_sigma_contacts: float = 4.0
+    locality_same_hemi_diff_shaft: float = 0.35
+    locality_diff_hemi_weight: float = 0.08
+    locality_unknown_diff_shaft: float = 0.15
+    local_member_weight: float = 0.30
+    distant_member_score: float = 0.60
+    distant_member_rel_frac: float = 0.78
+    distant_member_bg_margin: float = 0.22
+
     # Multi-channel weighting, N-channel extreme-value adjustment & artifact guard
     use_multichannel_factor: bool = True
-    min_channels: int = 2
-    single_channel_factor: float = 0.50
+    min_channels: int = 1
+    single_channel_factor: float = 0.55
     n_channel_ref: int = 12
     n_channel_penalty_k: float = 0.08
     same_shaft_min_array: int = 20
@@ -96,8 +116,8 @@ class DetectorConfig:
     global_artifact_penalty: float = 0.50
 
     # Calibration onto [0, 1] so intuitive thresholds sit in [0.50, 0.85]
-    cal_center: float = 0.46
-    cal_slope: float = 5.5
+    cal_center: float = 0.45
+    cal_slope: float = 5.6
 
     # Active signs & decision threshold (applied in rescore_candidates for instant GUI updates)
     active_signs: tuple[str, ...] = SIGN_NAMES
@@ -326,11 +346,125 @@ def _combine_signs(
     return np.clip(0.45 * soft_or + 0.55 * mean_s, 0.0, 1.0)
 
 
+def _contact_position(name: str) -> float | None:
+    """Numeric contact index along a shaft (midpoint for bipolar derivations), or ``None``."""
+    parts = bipolar_parts(name)
+    if parts is not None:
+        _, na = split_contact(parts[0])
+        _, nb = split_contact(parts[1])
+        if na is not None and nb is not None:
+            return 0.5 * (na + nb)
+        return float(na) if na is not None else (float(nb) if nb is not None else None)
+    _, num = split_contact(name)
+    return float(num) if num is not None else None
+
+
+def _shaft_hemisphere(shaft: str) -> str | None:
+    """Heuristic hemisphere prefix from anatomical shaft names like ``LA``/``RAH`` (not ``P1``)."""
+    s = shaft.strip()
+    if len(s) >= 2 and s[0] in ("L", "R") and s[1].isalpha():
+        return s[0]
+    return None
+
+
+@lru_cache(maxsize=64)
+def _build_locality_matrix_cached(
+    recording_path_str: str,
+    valid_names: tuple[str, ...],
+    sigma_mm: float,
+    sigma_contacts: float,
+    same_hemi_diff_shaft: float,
+    diff_hemi_weight: float,
+    unknown_diff_shaft: float,
+) -> np.ndarray:
+    """Pairwise spatial locality weights ``W[i, j] in [0, 1]`` with ``W[i, i] = 0``.
+
+    Uses 3D MNI152 Euclidean distance ``exp(-0.5 * (d_mm / sigma_mm)^2)`` whenever both
+    contacts have coordinates in BIDS ``*_electrodes.tsv``. Falls back per pair to same-shaft
+    contact spacing ``exp(-0.5 * (|Δcontact| / sigma_contacts)^2)`` and cross-shaft priors.
+    """
+    n = len(valid_names)
+    w = np.zeros((n, n), dtype=np.float64)
+    if n <= 1:
+        return w
+
+    xyz_by_idx: dict[int, np.ndarray] = {}
+    if recording_path_str:
+        try:
+            elec = load_electrodes(Path(recording_path_str))
+            if elec is not None and not elec.empty:
+                pos_df = channel_positions(list(valid_names), elec)
+                if not pos_df.empty:
+                    coord_map = {
+                        str(r["channel"]): np.array([float(r["x"]), float(r["y"]), float(r["z"])], dtype=np.float64)
+                        for _, r in pos_df.iterrows()
+                    }
+                    for i, ch in enumerate(valid_names):
+                        if ch in coord_map:
+                            xyz_by_idx[i] = coord_map[ch]
+        except Exception:  # noqa: BLE001 - coordinate loading must never break detection
+            xyz_by_idx = {}
+
+    shafts = [shaft_of(c) for c in valid_names]
+    positions = [_contact_position(c) for c in valid_names]
+    hemis = [_shaft_hemisphere(sh) for sh in shafts]
+
+    inv_2sig_mm2 = 0.5 / max(sigma_mm, 1e-3) ** 2
+    inv_2sig_c2 = 0.5 / max(sigma_contacts, 1e-3) ** 2
+
+    for i in range(n):
+        pi_xyz = xyz_by_idx.get(i)
+        sh_i = shafts[i]
+        pos_i = positions[i]
+        hm_i = hemis[i]
+        for j in range(i + 1, n):
+            pj_xyz = xyz_by_idx.get(j)
+            if pi_xyz is not None and pj_xyz is not None:
+                d2 = float(np.sum((pi_xyz - pj_xyz) ** 2))
+                wij = float(np.exp(-d2 * inv_2sig_mm2))
+            elif sh_i == shafts[j]:
+                if pos_i is not None and positions[j] is not None:
+                    dc = abs(pos_i - positions[j])
+                    wij = float(np.exp(-(dc * dc) * inv_2sig_c2))
+                else:
+                    wij = 0.75
+            else:
+                hm_j = hemis[j]
+                if hm_i is not None and hm_j is not None:
+                    wij = same_hemi_diff_shaft if hm_i == hm_j else diff_hemi_weight
+                else:
+                    wij = unknown_diff_shaft
+            w[i, j] = wij
+            w[j, i] = wij
+    return w
+
+
+def _get_locality_matrix(recording: Recording, valid_names: list[str], cfg: DetectorConfig) -> np.ndarray:
+    """Return pairwise spatial locality weights ``W[i, j]`` for ``valid_names``."""
+    n = len(valid_names)
+    if not cfg.use_spatial_locality:
+        w = np.ones((n, n), dtype=np.float64)
+        np.fill_diagonal(w, 0.0)
+        return w
+    rec_path = str(recording.info.path) if getattr(recording, "info", None) and recording.info.path else ""
+    return _build_locality_matrix_cached(
+        rec_path,
+        tuple(valid_names),
+        float(cfg.locality_sigma_mm),
+        float(cfg.locality_sigma_contacts),
+        float(cfg.locality_same_hemi_diff_shaft),
+        float(cfg.locality_diff_hemi_weight),
+        float(cfg.locality_unknown_diff_shaft),
+    )
+
+
 def _transient_sign(
     x: np.ndarray,
     x_hf: np.ndarray,
     iso_map: np.ndarray,
-    ch_order: np.ndarray,
+    best_idx: int,
+    neighbor_idx: int | None,
+    neighbor_weight: float,
     p: int,
     lo: int,
     hi: int,
@@ -343,15 +477,19 @@ def _transient_sign(
     and sustained oscillatory bursts have many cycles, low isolation, and narrowband spectra.
     """
     n_samp = x.shape[1]
-    best = int(ch_order[0])
+    best = int(best_idx)
     w125 = max(int(round(0.125 * fs)), 4)
     w250 = max(int(round(0.25 * fs)), 6)
 
-    # 1) Flanking isolation ratio (blend primary + 2nd channel when multi-channel)
+    # 1) Flanking isolation ratio (blend primary + locally-weighted best neighbor)
     iso_pk = iso_map[:, lo:hi].max(axis=1)
     iso1 = float(iso_pk[best])
-    iso2 = float(iso_pk[ch_order[1]]) if len(ch_order) > 1 else iso1
-    s_iso = float(_sigmoid(1.5 * (0.5 * iso1 + 0.5 * iso2 - 1.85)))
+    if neighbor_idx is not None and neighbor_weight > 0.0:
+        iso2 = float(iso_pk[int(neighbor_idx)])
+        iso_blend = (iso1 + neighbor_weight * iso2) / (1.0 + neighbor_weight)
+    else:
+        iso_blend = iso1
+    s_iso = float(_sigmoid(1.5 * (iso_blend - 1.85)))
 
     # 2) 10-60 Hz kurtosis on 250ms window (peakedness)
     seg_hf = x_hf[best, max(0, p - w125) : min(n_samp, p + w125)]
@@ -388,40 +526,66 @@ def _transient_sign(
 def channel_count_factor(
     n_channels: int,
     n_valid_channels: int,
-    n_same_shaft: int = 2,
+    n_local_channels: int = 2,
     *,
+    s2_local: float | None = None,
+    s_local_top2: float | None = None,
+    has_local_neighbor: bool = True,
+    global_artifact: bool = False,
     use_factor: bool = True,
-    single_channel_factor: float = 0.50,
+    single_channel_factor: float = 0.55,
     same_shaft_min_array: int = 20,
     cross_shaft_only_factor: float = 0.72,
     global_artifact_min_channels: int = 40,
     global_artifact_frac: float = 0.92,
     global_artifact_penalty: float = 0.50,
 ) -> float:
-    """Confidence multiplier encoding cross-channel count, same-shaft propagation, and artifact guard."""
+    """Smooth spatial-locality & artifact confidence multiplier.
+
+    When continuous local-neighbor support ``s2_local`` is provided (v4), replaces the brittle
+    ``n_channels == 1`` step cliff with a smooth sigmoid ramp from ``single_channel_factor`` (0.55)
+    up to 1.00 (0.94 from the strongest local neighbor + 0.06 from multi-neighbor spread
+    ``s_local_top2``). On large arrays (>=20 contacts), peaks without local support (``s2_local < 0.35``)
+    still receive the cross-probe penalty (``cross_shaft_only_factor = 0.72``).
+    """
     if not use_factor:
         return 1.0
-    if n_channels <= 1:
-        factor = single_channel_factor
-    elif n_channels == 2:
-        factor = 0.93
-    elif n_channels == 3:
-        factor = 0.97
+    if s2_local is not None:
+        if not has_local_neighbor:
+            factor = 0.88
+        else:
+            top2 = s2_local if s_local_top2 is None else float(s_local_top2)
+            sig_loc = float(_sigmoid(12.0 * (float(s2_local) - 0.28)))
+            spread_bonus = 0.06 * float(np.clip((top2 - 0.25) / 0.35, 0.0, 1.0))
+            factor = float(single_channel_factor) + (0.94 - float(single_channel_factor)) * sig_loc + spread_bonus
+            if n_valid_channels >= same_shaft_min_array and float(s2_local) < 0.35:
+                factor *= cross_shaft_only_factor
     else:
-        factor = 1.0
-    # On large arrays (>=20 contacts), penalize distant cross-probe-only coincidences with no same-shaft spread.
-    if n_valid_channels >= same_shaft_min_array and n_channels >= 2 and n_same_shaft < 2:
-        factor *= cross_shaft_only_factor
-    if n_valid_channels >= global_artifact_min_channels and (n_channels / max(n_valid_channels, 1)) >= global_artifact_frac:
+        if n_channels <= 1:
+            factor = single_channel_factor
+        elif n_channels == 2:
+            factor = 0.93
+        elif n_channels == 3:
+            factor = 0.97
+        else:
+            factor = 1.0
+        if n_valid_channels >= same_shaft_min_array and n_channels >= 2 and n_local_channels < 2:
+            factor *= cross_shaft_only_factor
+
+    if global_artifact or (
+        n_valid_channels >= global_artifact_min_channels
+        and (n_channels / max(n_valid_channels, 1)) >= global_artifact_frac
+    ):
         factor *= global_artifact_penalty
-    return float(factor)
+    return float(np.clip(factor, 0.0, 1.0))
 
 
 def _format_description(row: dict, active_signs: Sequence[str]) -> str:
     parts = [f"{SIGN_SHORT[s]}:{row[f'sign_{s}']:.2f}" for s in active_signs if f"sign_{s}" in row]
     ch_note = f"{row['n_channels']}ch"
-    if row.get("n_same_shaft", 0) >= 2:
-        ch_note += f" ({row['n_same_shaft']} same-shaft)"
+    n_loc = int(row.get("n_local_channels", row.get("n_same_shaft", 0)) or 0)
+    if n_loc >= 2:
+        ch_note += f" ({n_loc} local)"
     if row.get("global_artifact", False):
         ch_note += " [global?]"
     det_str = f"{ch_note} | " + " ".join(parts)
@@ -438,10 +602,11 @@ def _extract_peak_features(
     combined: np.ndarray,
     valid_names: list[str],
     shafts: list[str],
+    locality_w: np.ndarray,
     fs: float,
     cfg: DetectorConfig,
 ) -> dict:
-    """Compute per-sign and multi-channel features at sample index ``p`` inside a preprocessed chunk."""
+    """Compute per-sign, spatially-local multi-channel features, and per-channel scores at sample ``p``."""
     cont_signs = ("wavelet", "tkeo", "amp_slope", "broadband")
     n_valid = len(valid_names)
     coinc_half = max(int(round(cfg.coincidence_sec * fs)), 1)
@@ -449,21 +614,73 @@ def _extract_peak_features(
     hi = min(combined.shape[1], int(p) + coinc_half + 1)
 
     ch_peaks = combined[:, lo:hi].max(axis=1)
-    all_order = np.argsort(ch_peaks)[::-1]
-    best_ch_idx = int(all_order[0])
+    best_ch_idx = int(np.argmax(ch_peaks))
     s1 = float(ch_peaks[best_ch_idx])
-    s2 = float(ch_peaks[all_order[1]]) if n_valid > 1 else 0.0
 
-    sh0 = shafts[best_ch_idx]
-    same_sh = [float(ch_peaks[j]) for j in range(n_valid) if j != best_ch_idx and shafts[j] == sh0]
-    s_same_sh = max(same_sh) if same_sh else s2
+    w_best = locality_w[best_ch_idx]  # W[best, best] == 0.0
+    w_max_avail = float(w_best.max()) if n_valid > 1 else 0.0
+    has_local_neighbor = (not cfg.use_spatial_locality) or (w_max_avail >= 0.25)
 
-    coactive_mask = ch_peaks >= min(cfg.coactive_score, s1)
+    if n_valid > 1:
+        local_weighted = w_best * ch_peaks
+        best_local_idx = int(np.argmax(local_weighted))
+        s2_local = float(local_weighted[best_local_idx])
+        w_local_2 = float(w_best[best_local_idx])
+        top2_vals = np.sort(local_weighted)[::-1][:2]
+        s_local_top2 = float(np.mean(top2_vals)) if len(top2_vals) >= 2 else s2_local
+    else:
+        best_local_idx = None
+        s2_local = 0.0
+        w_local_2 = 0.0
+        s_local_top2 = 0.0
+
+    # If the primary contact has NO nearby electrode recorded anywhere in the array (e.g. a lone
+    # contralateral contact like RA3 in sub-04), avoid artificially crushing its multi-channel score.
+    if not has_local_neighbor:
+        s2_effective = 0.72 * s1
+        s_same_sh = s2_effective
+    else:
+        s2_effective = s2_local
+        sh0 = shafts[best_ch_idx]
+        same_sh = [float(w_best[j] * ch_peaks[j]) for j in range(n_valid) if j != best_ch_idx and shafts[j] == sh0]
+        s_same_sh = max(same_sh) if same_sh else s2_local
+
+    # Check global artifact against absolute floor BEFORE background-relative pruning.
+    n_global_hit = int((ch_peaks >= max(0.50, cfg.coactive_large_score)).sum())
+    is_global = (n_valid >= cfg.global_artifact_min_channels) and (
+        (n_global_hit / max(n_valid, 1)) >= cfg.global_artifact_frac
+    )
+
+    # Locality-aware & background-relative channel membership:
+    # - Local contacts (within spatial kernel) use a gentler threshold so decaying spike fields are preserved.
+    # - On large arrays (>=16 ch), exclude the 140ms soft-OR resting floor (~0.33-0.43).
+    # - Distant contacts (outside spatial kernel) are included only if independently very strong.
+    is_large = n_valid >= cfg.coactive_bg_min_array
+    bg_med = min(float(np.median(ch_peaks)), 0.55) if is_large else 0.0
+    if is_large:
+        local_thresh = min(
+            max(cfg.coactive_large_score, cfg.coactive_large_rel_frac * s1, bg_med + cfg.coactive_bg_margin),
+            s1,
+        )
+        dist_thresh = min(
+            max(cfg.distant_member_score, cfg.distant_member_rel_frac * s1, bg_med + cfg.distant_member_bg_margin),
+            s1,
+        )
+    else:
+        local_thresh = min(max(cfg.coactive_score, cfg.coactive_rel_frac * s1), s1)
+        dist_thresh = min(max(cfg.distant_member_score - 0.05, (cfg.distant_member_rel_frac - 0.06) * s1), s1)
+
+    if cfg.use_spatial_locality:
+        is_local_ch = w_best >= cfg.local_member_weight
+        coactive_mask = (is_local_ch & (ch_peaks >= local_thresh)) | ((~is_local_ch) & (ch_peaks >= dist_thresh))
+    else:
+        coactive_mask = ch_peaks >= local_thresh
+    coactive_mask[best_ch_idx] = True
+
     coactive_idx = np.flatnonzero(coactive_mask)
-    if len(coactive_idx) == 0:
-        coactive_idx = np.array([best_ch_idx], dtype=int)
     order = coactive_idx[np.argsort(ch_peaks[coactive_idx])[::-1]]
     ev_channels = [valid_names[i] for i in order]
+    channel_scores = {valid_names[i]: round(float(ch_peaks[i]), 3) for i in order}
     n_ch = len(ev_channels)
 
     shaft_counts: dict[str, int] = {}
@@ -471,27 +688,47 @@ def _extract_peak_features(
         sh = shafts[i]
         shaft_counts[sh] = shaft_counts.get(sh, 0) + 1
     n_same_shaft = max(shaft_counts.values()) if shaft_counts else 0
+    if cfg.use_spatial_locality:
+        n_local_channels = int(sum(1 for i in order if i == best_ch_idx or w_best[i] >= cfg.local_member_weight))
+    else:
+        n_local_channels = n_same_shaft
 
     s_vals: dict[str, float] = {}
     for s in cont_signs:
         ch_s = sign_maps[s][:, lo:hi].max(axis=1)
-        s_top1 = float(ch_s[order[0]])
-        s_top2 = float(ch_s[order[1]]) if len(order) > 1 else (float(np.sort(ch_s)[-2]) if n_valid > 1 else s_top1)
-        s_vals[s] = 0.65 * s_top1 + 0.35 * s_top2
-    s_vals["transient"] = _transient_sign(x_valid, x_hf, iso_map, all_order, int(p), lo, hi, fs)
-
-    is_global = (n_valid >= cfg.global_artifact_min_channels) and (
-        (n_ch / max(n_valid, 1)) >= cfg.global_artifact_frac
+        s_top1 = float(ch_s[best_ch_idx])
+        if best_local_idx is not None and has_local_neighbor:
+            s_top2 = float(w_local_2 * ch_s[best_local_idx])
+            s_vals[s] = 0.65 * s_top1 + 0.35 * s_top2
+        else:
+            s_vals[s] = s_top1
+    s_vals["transient"] = _transient_sign(
+        x_valid,
+        x_hf,
+        iso_map,
+        best_ch_idx,
+        best_local_idx if has_local_neighbor else None,
+        w_local_2 if has_local_neighbor else 0.0,
+        int(p),
+        lo,
+        hi,
+        fs,
     )
+
     return {
         "det_channels": ev_channels,
+        "channel_scores": channel_scores,
         "base_score": round(s1, 4),
         "s1_score": round(s1, 4),
-        "s2_score": round(s2, 4),
+        "s2_score": round(s2_effective, 4),
+        "s2_local_raw": round(s2_local, 4),
+        "s_local_top2": round(s_local_top2, 4),
+        "has_local_neighbor": bool(has_local_neighbor),
         "s_same_shaft": round(s_same_sh, 4),
         "n_channels": int(n_ch),
         "n_valid_channels": int(n_valid),
         "n_same_shaft": int(n_same_shaft),
+        "n_local_channels": int(n_local_channels),
         "global_artifact": bool(is_global),
         **{f"sign_{s}": round(s_vals[s], 4) for s in SIGN_NAMES},
     }
@@ -553,10 +790,11 @@ def scan_chunk(
         return empty_candidates_df()
 
     shafts = [shaft_of(c) for c in valid_names]
+    locality_w = _get_locality_matrix(recording, valid_names, cfg)
     rows: list[dict] = []
     for p in peaks:
         feats = _extract_peak_features(
-            int(p), x_valid, x_hf, iso_map, sign_maps, combined, valid_names, shafts, fs, cfg
+            int(p), x_valid, x_hf, iso_map, sign_maps, combined, valid_names, shafts, locality_w, fs, cfg
         )
         ev_channels = feats.pop("det_channels")
         peak_sec = pad_lo + float(p) / fs
@@ -586,7 +824,7 @@ def score_events(
     eval_half_sec: float = 0.25,
     channels: list[str] | None = None,
 ) -> pd.DataFrame:
-    """Evaluate the v3 detector on an existing event table (e.g. BIDS expert annotations).
+    """Evaluate the v4 detector on an existing event table (e.g. BIDS expert annotations).
 
     Never drops events regardless of ``confidence_threshold`` or ``min_channels``. Each event's
     original ``event_id``, ``onset_sec``, ``duration_sec``, and ``channels`` are preserved while
@@ -623,13 +861,18 @@ def score_events(
                     "source_description": str(ev.get("description", "")),
                     "confidence_score": 0.0,
                     "peak_sec": float(centers[row_idx]),
+                    "channel_scores": {},
                     "base_score": 0.0,
                     "s1_score": 0.0,
                     "s2_score": 0.0,
+                    "s2_local_raw": 0.0,
+                    "s_local_top2": 0.0,
+                    "has_local_neighbor": True,
                     "s_same_shaft": 0.0,
                     "n_channels": 0,
                     "n_valid_channels": 0,
                     "n_same_shaft": 0,
+                    "n_local_channels": 0,
                     "global_artifact": False,
                     **{f"sign_{s}": 0.0 for s in SIGN_NAMES},
                 }
@@ -639,6 +882,7 @@ def score_events(
         x_valid = x[valid_idx]
         valid_names = [names[i] for i in valid_idx]
         shafts = [shaft_of(c) for c in valid_names]
+        locality_w = _get_locality_matrix(recording, valid_names, cfg)
         sign_maps, x_hf, iso_map = _compute_sign_maps(x_valid, fs, cfg)
         combined = _combine_signs(sign_maps, cont_signs, cfg.sign_weights())
         max_env = combined.max(axis=0)
@@ -656,7 +900,7 @@ def score_events(
                 p = lo_i + int(np.argmax(max_env[lo_i:hi_i]))
 
             feats = _extract_peak_features(
-                p, x_valid, x_hf, iso_map, sign_maps, combined, valid_names, shafts, fs, cfg
+                p, x_valid, x_hf, iso_map, sign_maps, combined, valid_names, shafts, locality_w, fs, cfg
             )
             feats.pop("det_channels", None)
             out_rows[row_idx] = {
@@ -682,16 +926,21 @@ RAW_CANDIDATE_COLUMNS = [
     "onset_sec",
     "duration_sec",
     "channels",
+    "channel_scores",
     "confidence_score",
     "description",
     "peak_sec",
     "base_score",
     "s1_score",
     "s2_score",
+    "s2_local_raw",
+    "s_local_top2",
+    "has_local_neighbor",
     "s_same_shaft",
     "n_channels",
     "n_valid_channels",
     "n_same_shaft",
+    "n_local_channels",
     "global_artifact",
     *(f"sign_{s}" for s in SIGN_NAMES),
 ]
@@ -754,7 +1003,13 @@ def rescore_candidates(
 
     n_chs = df["n_channels"].to_numpy(dtype=int)
     n_valids = df["n_valid_channels"].to_numpy(dtype=int)
-    n_same = df["n_same_shaft"].to_numpy(dtype=int) if "n_same_shaft" in df.columns else n_chs
+    if "n_local_channels" in df.columns:
+        n_local = df["n_local_channels"].to_numpy(dtype=int)
+    elif "n_same_shaft" in df.columns:
+        n_local = df["n_same_shaft"].to_numpy(dtype=int)
+    else:
+        n_local = n_chs
+    g_arts = df["global_artifact"].to_numpy(dtype=bool) if "global_artifact" in df.columns else np.zeros(len(df), dtype=bool)
 
     if cfg.use_multichannel_factor and {"s1_score", "s2_score", "s_same_shaft"} <= set(df.columns):
         s1 = df["s1_score"].to_numpy(dtype=np.float64)
@@ -778,12 +1033,21 @@ def rescore_candidates(
     else:
         fused = energy_score
 
+    has_loc_cols = {"s2_local_raw", "s_local_top2", "has_local_neighbor"} <= set(df.columns)
+    s2_raw_arr = df["s2_local_raw"].to_numpy(dtype=np.float64) if has_loc_cols else [None] * len(df)
+    top2_arr = df["s_local_top2"].to_numpy(dtype=np.float64) if has_loc_cols else [None] * len(df)
+    has_nbr_arr = df["has_local_neighbor"].to_numpy(dtype=bool) if has_loc_cols else np.ones(len(df), dtype=bool)
+
     factors = np.array(
         [
             channel_count_factor(
                 int(nc),
                 int(nv),
-                int(ns),
+                int(nl),
+                s2_local=None if s2r is None else float(s2r),
+                s_local_top2=None if t2 is None else float(t2),
+                has_local_neighbor=bool(hn),
+                global_artifact=bool(ga),
                 use_factor=cfg.use_multichannel_factor,
                 single_channel_factor=cfg.single_channel_factor,
                 same_shaft_min_array=cfg.same_shaft_min_array,
@@ -792,7 +1056,7 @@ def rescore_candidates(
                 global_artifact_frac=cfg.global_artifact_frac,
                 global_artifact_penalty=cfg.global_artifact_penalty,
             )
-            for nc, nv, ns in zip(n_chs, n_valids, n_same)
+            for nc, nv, nl, s2r, t2, hn, ga in zip(n_chs, n_valids, n_local, s2_raw_arr, top2_arr, has_nbr_arr, g_arts)
         ],
         dtype=np.float64,
     )

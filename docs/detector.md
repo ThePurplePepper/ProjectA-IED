@@ -1,4 +1,4 @@
-# Multi-Sign & Multi-Channel IED Candidate Detector (`v3`)
+# Multi-Sign & Spatially-Local Multi-Channel IED Candidate Detector (`v4`)
 
 > Implementation: [`src/ied_detector/detector.py`](../src/ied_detector/detector.py) · Displayer wrapper: [`src/ied_detector/displayer.py`](../src/ied_detector/displayer.py) · Benchmark script: [`scripts/eval_detector_bids.py`](../scripts/eval_detector_bids.py)
 
@@ -8,7 +8,7 @@ This detector is a **Stage-1 candidate IED proposer** that powers the interactiv
 
 1. **High recall (low false-negative rate):** As a base filter feeding human clinical review, it prioritizes surfacing true IEDs even when accepting false positives, while exposing calibrated thresholds for stricter workflows.
 2. **Unsupervised (zero ML training):** Because the GUI is used to label the clinical Rambam dataset from scratch, avoiding a BIDS-trained classifier in Stage 1 prevents domain-shift overfitting (NREM sleep / Blackrock 2 kHz → clinical Rambam 4096 Hz) and avoids confirmation bias in the ground-truth reference dataset.
-3. **Cross-channel sEEG heuristic:** True IEDs typically propagate across multiple nearby contacts (80.8% of expert-annotated BIDS events span $\ge 2$ channels; 62.4% span $\ge 3$). The detector computes per-channel signs and combines them with continuous multi-channel co-activation strength and same-shaft preference.
+3. **Spatially-local multi-channel sEEG heuristic:** True IEDs are focal to a local brain area and typically propagate across nearby contacts (80.8% of expert-annotated BIDS events span $\ge 2$ channels; 62.4% span $\ge 3$). The detector weights cross-channel support using a **3D MNI distance kernel** (when electrode coordinates exist) or a **same-shaft contact-spacing kernel** (fallback for clinical recordings like Rambam `Patient3`), and highlights only focal participating channels with **3-tier intensity color-coding**.
 4. **Chunked streaming speed:** Runs in 30 s chunks (aligned with Rambam parquet row groups) with internal anti-aliased decimation to ~250–256 Hz, allowing 1+ hour 4096 Hz recordings (~2.3 GB on disk) to stream incrementally at ~2.3 s per 30 s chunk and ~125 MB RAM.
 
 ---
@@ -21,7 +21,7 @@ This detector is a **Stage-1 candidate IED proposer** that powers the interactiv
 | Subband Teager–Kaiser Energy Operator (TKEO) & Amplitude/Slope | Falach et al., *Scientific Data* (2024) — top SHAP features (`ptp_amp`, `kaiser 1–2`) & Geva-Sagiv/Staresina baseline | Joint amplitude × sharpness response immune to slow high-amplitude waves |
 | 10–60 Hz & 4–45 Hz log-envelope Z-scoring | Janca et al. (2015, cited in Quon et al. 2022) | Strips $<4\text{ Hz}$ NREM slow waves and Gaussianizes right-skewed envelope tails |
 | Broadband spectral entropy & flanking isolation / anti-spindle | Falach et al. (2024) `#2` SHAP (`entropy`) & Quon et al. (2022) Grad-CAM | Separates brief broadband spikes from narrowband sleep spindles (11–16 Hz) and sustained bursts |
-| Multi-channel co-activation & same-shaft spread | Antoniades et al., *IEEE TNSRE* (2017) | Down-weights isolated single-channel spikes and distant cross-probe coincidences |
+| Spatially-local multi-channel co-activation & propagation | Antoniades et al., *IEEE TNSRE* (2017) | Rewards nearby contacts along a shaft / 3D neighborhood and suppresses distant unrelated cross-probe coincidences |
 
 ---
 
@@ -58,42 +58,56 @@ Each sign maps a signal feature to $[0, 1]$ via a logistic sigmoid $\sigma(x) = 
 
 ### Sign 5 — Transient / Anti-Spindle & Spectral Entropy (`transient` / `TRNS`)
 Evaluated on each extracted candidate peak window ($\pm 125\text{ ms}$ / $\pm 250\text{ ms}$) to separate brief broadband IEDs from rhythmic sleep spindles and sustained noise bursts:
-- **Flanking isolation (`0.32`):** ratio of 100 ms core envelope to 800 ms flanking envelope in 10–60 Hz (blended across top 2 channels), mapped via $\sigma(1.5 (\text{iso} - 1.85))$.
+- **Flanking isolation (`0.32`):** ratio of 100 ms core envelope to 800 ms flanking envelope in 10–60 Hz (blended between primary and locally-weighted best neighbor), mapped via $\sigma(1.5 (\text{iso} - 1.85))$.
 - **Low oscillation count (`0.28`):** number of half-amplitude peaks $n_{\text{osc}}$ in $|x_{10\text{–}60\text{ Hz}}|$ over $\pm 250\text{ ms}$, mapped via $\sigma(0.75 (4.5 - n_{\text{osc}}))$ (spikes have 1–3 peaks; sleep spindles have 5–9+).
 - **10–60 Hz kurtosis (`0.22`):** excess kurtosis over 250 ms, mapped via $\sigma(0.85 \cdot \text{kurt})$.
 - **Broadband spectral entropy (`0.18`):** normalized Shannon entropy of the 250 ms Hann-windowed PSD, mapped via $\sigma(9.0 (H_{\text{spec}} - 0.36))$ (impulses spread power broadly across frequencies; slow waves and spindles concentrate power in a narrow peak).
 
 ---
 
-## 5. Confidence Rating Formula
+## 5. Spatial Locality Kernel & Confidence Rating Formula (`v4`)
 
+### 5.1 Pairwise Spatial Locality Matrix $W_{ij}$
+Cached once per recording (`_build_locality_matrix_cached`, with $W_{ii} = 0$):
+- **3D MNI152 coordinates available** (18/25 BIDS subjects via `*_electrodes.tsv`):
+  $$W_{ij} = \exp\!\left(-\frac{d_{ij}^2}{2\sigma_{\text{mm}}^2}\right), \quad \sigma_{\text{mm}} = 22\text{ mm}$$
+  Adjacent contacts (~4 mm) get $W \approx 0.98$, nearby ipsilateral structures (~15–20 mm) get $0.66\text{–}0.79$, and contralateral probes (~65 mm) get $W \approx 0.01$.
+- **Fallback when 3D coordinates are absent** (Rambam `Patient3`, BIDS `sub-08` & `sub-10..15`):
+  - **Same shaft:** $W_{ij} = \exp\!\left(-\frac{|\Delta\text{contact}|^2}{2\sigma_c^2}\right)$ with $\sigma_c = 4.0$ ($\Delta=1 \to 0.97$, $\Delta=2 \to 0.88$, $\Delta=4 \to 0.61$, $\Delta=8 \to 0.14$).
+  - **Different shafts:** `0.35` if anatomical prefixes match hemisphere (`L*`/`R*`), `0.08` if opposite hemispheres, or `0.15` for generic shaft names (`P1..P7`).
+
+### 5.2 Per-Peak Scoring & Focal Channel Highlighting
 1. **Permissive peak proposal:** Combine the 4 continuous energy maps per channel using a soft-OR + mean blend:
    $$C(c, t) = 0.45 \left(1 - \prod_{k \in S_E} (1 - w_k s_k(c, t))\right) + 0.55 \left(\frac{1}{|S_E|} \sum_{k \in S_E} s_k(c, t)\right)$$
    Find local peaks of $\max_c C(c, t)$ above `floor_score = 0.20`, separated by at least `merge_window_sec = 0.20 s`.
 
-2. **Two-tier cross-channel co-activation:** Around each peak $t_p \pm 70\text{ ms}$, record every channel's peak $C_c$. Any channel with $C_c \ge \min(\text{coactive\_score}, s_1)$ (`coactive_score = 0.35`) joins the event's channel list (`n_channels`), ordered by descending strength. Also record:
-   - $s_1$: strongest channel score,
-   - $s_2$: 2nd-strongest channel score,
-   - $s_{\text{shaft}}$: strongest same-shaft neighbor of the primary channel,
-   - $n_{\text{same\_shaft}}$: max co-active contacts sharing one electrode shaft.
+2. **Spatially-local neighbor weighting:** Around each peak $t_p \pm 70\text{ ms}$, let $b = \arg\max_c C_c$ be the primary channel ($s_1 = C_b$). Compute locally weighted neighbor scores $L_j = W_{bj} C_j$:
+   - $b_2 = \arg\max_{j \neq b} L_j$, $s_{2,\text{loc}} = L_{b_2}$, and $s_{\text{top2}}$ (mean of top-2 local neighbor scores).
+   - $s_{\text{shaft}} = \max_{j \neq b,\, \text{shaft}(j)=\text{shaft}(b)} L_j$.
+   - Each continuous sign blends primary + locally-weighted best neighbor: $0.65\,s_k(b) + 0.35\,W_{b,b_2} s_k(b_2)$.
+   - **Isolated-contact guard:** If a recording has a lone electrode with no neighbor in the kernel ($\max_j W_{bj} < 0.25$, e.g. `RA3` in `sub-04`), it is not artificially crushed by a missing neighbor.
 
-3. **Multi-channel energy consensus & $N$-channel extreme-value adjustment:**
-   $$E_{\text{mc}} = 0.65\,E_{\text{signs}} + 0.35\,(0.55\,s_1 + 0.30\,s_2 + 0.15\,s_{\text{shaft}})$$
+3. **Background-relative & locality-aware focal channel list (`channels` + `channel_scores`):**
+   On large arrays ($N_{\text{valid}} \ge 16$), the 140 ms soft-OR background floor sits around $m_{\text{bg}} = \min(\text{median}_c C_c,\, 0.55) \approx 0.33\text{–}0.43$. A channel $j$ joins `channels` if:
+   - **Local** ($W_{bj} \ge 0.30$) and $C_j \ge \max(0.44,\, 0.50\,s_1,\, m_{\text{bg}} + 0.12)$ (or $\max(0.36,\, 0.42\,s_1)$ on small arrays $< 16\text{ ch}$), **or**
+   - **Distant** ($W_{bj} < 0.30$) and independently very strong: $C_j \ge \max(0.60,\, 0.78\,s_1,\, m_{\text{bg}} + 0.22)$.
+   - Each participating channel's score $C_j$ is saved in `channel_scores` so the GUI renders **3-tier intensity color-coding** relative to $s_1$: **Primary** ($\ge 0.85\,s_1$, deep crimson, thick), **Strong** ($0.68\text{–}0.85\,s_1$, orange), and **Mild** ($< 0.68\,s_1$, amber).
+
+4. **Multi-channel energy consensus & $N$-channel extreme-value adjustment:**
+   $$E_{\text{mc}} = 0.65\,E_{\text{signs}} + 0.35\,(0.55\,s_1 + 0.30\,s_{2,\text{loc}} + 0.15\,s_{\text{shaft}})$$
    $$E = \operatorname{clip}\!\left(E_{\text{mc}} - k_N \ln\max\!\left(\frac{N_{\text{valid}}}{12},\, 1\right),\; 0.01,\; 1.0\right), \quad k_N = 0.08$$
-   Subtracting $k_N \ln(N_{\text{valid}}/12)$ compensates for multiple-comparisons noise inflation on large 50–86 channel arrays (e.g. Rambam and UCLA) without penalizing small 8–12 channel recordings.
 
-4. **Geometric–arithmetic Energy $\times$ Transient fusion:**
+5. **Geometric–arithmetic Energy $\times$ Transient fusion:**
    $$F = 0.55\sqrt{E \cdot T} + 0.45\,(0.60\,E + 0.40\,T)$$
-   The geometric term $\sqrt{E \cdot T}$ suppresses high-energy rhythmic oscillations (high $E$, low $T$) while the arithmetic term preserves broad atypical sharp waves.
 
-5. **Spatial multipliers:**
-   - **Channel count:** $0.50$ ($1\text{ ch}$), $0.93$ ($2\text{ ch}$), $0.97$ ($3\text{ ch}$), $1.00$ ($\ge 4\text{ ch}$).
-   - **Same-shaft propagation (large arrays):** If $N_{\text{valid}} \ge 20$ and $n_{\text{channels}} \ge 2$ but $n_{\text{same\_shaft}} < 2$ (only distant unrelated probes fired), multiply by `0.72`.
-   - **Global artifact guard:** If $N_{\text{valid}} \ge 40$ and $n_{\text{channels}} / N_{\text{valid}} \ge 0.92$, multiply by `0.50`.
+6. **Smooth spatial-locality multiplier & artifact guard (`channel_count_factor`):**
+   Replaces the brittle `n_channels == 1` cliff with a continuous sigmoid over $s_{2,\text{loc}}$:
+   $$M_{\text{loc}} = 0.55 + 0.39\,\sigma\!\big(12(s_{2,\text{loc}} - 0.28)\big) + 0.06\,\operatorname{clip}\!\left(\frac{s_{\text{top2}} - 0.25}{0.35},\, 0,\, 1\right)$$
+   - On large arrays ($N_{\text{valid}} \ge 20$), if local support is weak ($s_{2,\text{loc}} < 0.35$), multiply by `0.72` (suppressing isolated or distant-probe coincidences).
+   - **Global artifact guard:** Evaluated *before* background pruning; if $N_{\text{valid}} \ge 40$ and $\ge 92\%$ of channels exceed `0.50`, multiply by `0.50`.
 
-6. **Calibrated confidence score:**
-   $$\text{confidence} = \sigma\!\big(5.5 \cdot (F \cdot M_{\text{spatial}} - 0.46)\big) \in [0, 1]$$
-   Events are emitted when $\text{confidence} \ge \text{confidence\_threshold}$ and $n_{\text{channels}} \ge \text{min\_channels}$.
+7. **Calibrated confidence score:**
+   $$\text{confidence} = \sigma\!\big(5.6 \cdot (F \cdot M_{\text{spatial}} - 0.45)\big) \in [0, 1]$$
 
 ---
 
@@ -101,8 +115,7 @@ Evaluated on each extracted candidate peak window ($\pm 125\text{ ms}$ / $\pm 25
 
 | Parameter | Default | Description |
 |---|---:|---|
-| `chunk_sec` | `30.0` | Chunk duration (s); aligns with Rambam parquet row groups |
-| `margin_sec` | `2.0` | Overlap padding (s) on each chunk edge for filter & baseline warm-up |
+| `chunk_sec` / `margin_sec` | `30.0` / `2.0` | Chunk duration & edge filter warm-up padding (s) |
 | `target_sfreq` | `256.0` | Target internal sampling rate (Hz) via integer decimation |
 | `bandpass_low` / `bandpass_high` | `1.0` / `70.0` | Main conditioning bandpass edges (Hz) |
 | `spike_band_low` / `spike_band_high` | `4.0` / `45.0` | Log spike-band envelope edges for Sign 1 (Hz) |
@@ -117,65 +130,72 @@ Evaluated on each extracted candidate peak window ($\pm 125\text{ ms}$ / $\pm 25
 | `z0_tkeo_log` / `tkeo_log_slope` | `2.3` / `0.85` | Logistic center & slope for 15–60 Hz subband log-TKEO Z-score |
 | `z0_amp_slope` | `5.0` | Logistic center for geometric amplitude × slope Z-score |
 | `z0_broadband` / `broadband_sigmoid_slope` | `2.3` / `1.15` | Logistic center & slope for Janca 10–60 Hz log-envelope Z-score |
-| `floor_score` | `0.20` | Permissive peak extraction floor cached per chunk for live re-scoring |
-| `coactive_score` | `0.35` | Secondary threshold for counting co-activating channels (hysteresis) |
-| `coincidence_sec` | `0.07` | Half-window ($\pm 70\text{ ms}$) for cross-channel co-activation |
-| `merge_window_sec` | `0.20` | Minimum spacing (s) between adjacent candidate peaks |
-| `window_sec` | `0.30` | Candidate display window duration (s) centered on `peak_sec` |
-| `use_multichannel_factor` | `True` | Enables continuous multi-channel consensus and spatial multipliers |
-| `min_channels` | `2` | Minimum co-active channels required to surface a suspect |
-| `single_channel_factor` | `0.50` | Multiplier applied to isolated 1-channel hits when `min_channels = 1` |
+| `floor_score` / `coincidence_sec` / `merge_window_sec` | `0.20` / `0.07` / `0.20` | Peak extraction floor, $\pm 70\text{ ms}$ co-activation window, and min peak spacing |
+| `use_spatial_locality` | `True` | Enables 3D MNI / same-shaft contact-spacing locality matrix $W_{ij}$ |
+| `locality_sigma_mm` / `locality_sigma_contacts` | `22.0` / `4.0` | Gaussian spatial kernel widths (3D MNI mm and contact spacing fallback) |
+| `locality_same_hemi_diff_shaft` / `locality_diff_hemi_weight` / `locality_unknown_diff_shaft` | `0.35` / `0.08` / `0.15` | Cross-shaft fallback priors when 3D coordinates are absent |
+| `local_member_weight` | `0.30` | Minimum $W_{bj}$ to classify a channel as locally connected to the primary peak |
+| `coactive_score` / `coactive_large_score` | `0.36` / `0.44` | Minimum local co-activation floor (small $< 16\text{ ch}$ vs large $\ge 16\text{ ch}$ arrays) |
+| `coactive_rel_frac` / `coactive_large_rel_frac` / `coactive_bg_margin` | `0.42` / `0.50` / `0.12` | Relative-to-$s_1$ and above-median background margins for focal channel display |
+| `distant_member_score` / `distant_member_rel_frac` / `distant_member_bg_margin` | `0.60` / `0.78` / `0.22` | Stricter prominence criteria for distant ($W_{bj} < 0.30$) contacts to join `channels` |
+| `use_multichannel_factor` / `min_channels` | `True` / `1` | Smooth spatial-locality multiplier (hard `min_channels >= 2` optional via GUI slider) |
+| `single_channel_factor` | `0.55` | Lower asymptote of smooth spatial-locality multiplier for unsupported 1-ch peaks |
 | `n_channel_ref` / `n_channel_penalty_k` | `12` / `0.08` | Reference channel count and slope for $N$-channel extreme-value adjustment |
-| `same_shaft_min_array` / `cross_shaft_only_factor` | `20` / `0.72` | Large-array penalty when co-active hits lack $\ge 2$ contacts on the same shaft |
+| `same_shaft_min_array` / `cross_shaft_only_factor` | `20` / `0.72` | Large-array penalty when local support $s_{2,\text{loc}} < 0.35$ |
 | `global_artifact_min_channels` / `global_artifact_frac` / `global_artifact_penalty` | `40` / `0.92` / `0.50` | Penalty when $\ge 92\%$ of a large ($\ge 40\text{ ch}$) array spikes simultaneously |
-| `cal_center` / `cal_slope` | `0.46` / `5.5` | Final logistic calibration onto $[0, 1]$ |
-| `active_signs` | All 5 signs | Subset of signs included in `rescore_candidates` |
-| `confidence_threshold` | `0.55` | Minimum calibrated confidence required (default GUI preset: `0.60`) |
+| `cal_center` / `cal_slope` | `0.45` / `5.6` | Final logistic calibration onto $[0, 1]$ |
+| `active_signs` / `confidence_threshold` | All 5 signs / `0.55` | Subset of signs and minimum calibrated confidence (default GUI preset: `0.60`) |
 
 ---
 
-## 7. Benchmark Results — 25-Subject BIDS Dataset
+## 7. Benchmark Results — 25-Subject BIDS Dataset & Rambam `Patient3`
 
 Evaluated via `uv run python scripts/eval_detector_bids.py` across **all 25 subjects** (`data/public_bids/ieeg_ieds_bids/`, **76.7 min**, **853 expert-annotated IEDs**; greedy 1-to-1 nearest timestamp matching).
 
-- **Ground-truth expert channel spread** (`derivatives/*_events_interpretation.tsv`, 852 events with channel metadata): **80.8%** ($\ge 2\text{ ch}$), **62.4%** ($\ge 3\text{ ch}$), **19.2%** ($1\text{ ch}$).
+### 7.1 Old (`v3`, Global Multi-Channel) vs. New (`v4`, Spatial Locality) — $\pm 0.25\text{ s}$
 
-### Mode 3: Multi-Channel Detector (`min_channels >= 2` + MC Consensus, Default GUI Mode)
+| Threshold | GUI Preset | `v3` Recall | `v4` Recall | `v3` Subj Avg | `v4` Subj Avg | `v3` Prec | `v4` Prec | `v3` F1 | `v4` F1 | `v3` FP/min | `v4` FP/min | FP Change |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **0.50** | — | 93.8% | **93.7%** | 95.5% | **96.7%** | 10.8% | **13.4%** | 0.194 | **0.235** | 86.1 | **67.2** | **−22.0%** |
+| **0.55** | **Max Recall** | 92.0% | **91.9%** | 94.3% | **95.3%** | 13.8% | **16.4%** | 0.239 | **0.278** | 64.1 | **52.3** | **−18.4%** |
+| **0.60** | **High Recall** | 89.8% | **89.7%** | 93.3% | **93.7%** | 17.4% | **19.9%** | 0.292 | **0.326** | 47.3 | **40.1** | **−15.2%** |
+| **0.65** | — | 87.5% | **87.6%** | 90.1% | **91.8%** | 22.1% | **24.5%** | 0.352 | **0.383** | 34.3 | **30.0** | **−12.5%** |
+| **0.70** | **Balanced** | 84.9% | **85.1%** | 88.0% | **90.2%** | 28.1% | **30.3%** | 0.423 | **0.447** | 24.1 | **21.8** | **−9.5%** |
+| **0.75** | — | 81.1% | 80.2% | 84.9% | **86.3%** | 35.5% | **36.7%** | 0.494 | **0.504** | 16.4 | **15.4** | **−6.1%** |
+| **0.80** | **Strict** | 76.0% | 75.6% | 79.4% | **81.1%** | 47.3% | 46.5% | 0.583 | 0.576 | 9.4 | 9.7 | +3.2% |
+| **0.85** | **Ultra-Strict** | 68.0% | **68.0%** | 67.0% | **69.7%** | 63.7% | 61.4% | 0.658 | 0.645 | 4.3 | 4.8 | +11.6% |
+
+### 7.2 Full `v4` Per-Threshold Table (Default Smooth Spatial Locality)
 
 #### Strict Match Tolerance ($\pm 0.25\text{ s}$)
 
 | Threshold | GUI Preset | Recall | Mean Subj Recall | TP | FN | FP | Precision | F1 | TP / min | FP / min | TP : FP Ratio | FP : TP Ratio |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **0.35** | — | 96.6% | 97.1% | 824 | 29 | 11,863 | 6.5% | 0.122 | 10.7 | 154.6 | 0.07 | 14.40 |
-| **0.45** | — | 95.5% | 96.4% | 815 | 38 | 8,372 | 8.9% | 0.162 | 10.6 | 109.1 | 0.10 | 10.27 |
-| **0.50** | — | 93.8% | 95.5% | 800 | 53 | 6,602 | 10.8% | 0.194 | 10.4 | 86.1 | 0.12 | 8.25 |
-| **0.55** | **Max Recall** | **92.0%** | **94.3%** | 785 | 68 | 4,918 | **13.8%** | 0.239 | 10.2 | 64.1 | 0.16 | 6.26 |
-| **0.60** | **High Recall** | **89.8%** | **93.3%** | 766 | 87 | 3,629 | **17.4%** | 0.292 | 10.0 | 47.3 | 0.21 | 4.74 |
-| **0.65** | — | 87.5% | 90.1% | 746 | 107 | 2,634 | 22.1% | 0.352 | 9.7 | 34.3 | 0.28 | 3.53 |
-| **0.70** | **Balanced** | **84.9%** | **88.0%** | 724 | 129 | 1,849 | **28.1%** | 0.423 | 9.4 | 24.1 | 0.39 | 2.55 |
-| **0.75** | — | 81.1% | 84.9% | 692 | 161 | 1,259 | 35.5% | 0.494 | 9.0 | 16.4 | 0.55 | 1.82 |
-| **0.80** | **Strict** | **76.0%** | **79.4%** | 648 | 205 | 721 | **47.3%** | 0.583 | 8.4 | 9.4 | 0.90 | 1.11 |
-| **0.85** | **Ultra-Strict** | **68.0%** | **67.0%** | 580 | 273 | 330 | **63.7%** | **0.658** | 7.6 | **4.3** | **1.76** | **0.57** |
+| **0.35** | — | 97.0% | 98.1% | 827 | 26 | 9,851 | 7.7% | 0.143 | 10.8 | 128.4 | 0.08 | 11.91 |
+| **0.45** | — | 95.2% | 97.3% | 812 | 41 | 6,578 | 11.0% | 0.197 | 10.6 | 85.7 | 0.12 | 8.10 |
+| **0.50** | — | 93.7% | 96.7% | 799 | 54 | 5,156 | 13.4% | 0.235 | 10.4 | 67.2 | 0.15 | 6.45 |
+| **0.55** | **Max Recall** | **91.9%** | **95.3%** | 784 | 69 | 4,010 | **16.4%** | 0.278 | 10.2 | 52.3 | 0.20 | 5.11 |
+| **0.60** | **High Recall** | **89.7%** | **93.7%** | 765 | 88 | 3,073 | **19.9%** | 0.326 | 10.0 | 40.1 | 0.25 | 4.02 |
+| **0.65** | — | 87.6% | 91.8% | 747 | 106 | 2,302 | 24.5% | 0.383 | 9.7 | 30.0 | 0.32 | 3.08 |
+| **0.70** | **Balanced** | **85.1%** | **90.2%** | 726 | 127 | 1,672 | **30.3%** | 0.447 | 9.5 | 21.8 | 0.43 | 2.30 |
+| **0.75** | — | 80.2% | 86.3% | 684 | 169 | 1,179 | 36.7% | 0.504 | 8.9 | 15.4 | 0.58 | 1.72 |
+| **0.80** | **Strict** | **75.6%** | **81.1%** | 645 | 208 | 741 | **46.5%** | 0.576 | 8.4 | 9.7 | 0.87 | 1.15 |
+| **0.85** | **Ultra-Strict** | **68.0%** | **69.7%** | 580 | 273 | 365 | **61.4%** | **0.645** | 7.6 | **4.8** | **1.59** | **0.63** |
 
 #### Relaxed Match Tolerance ($\pm 0.50\text{ s}$)
 
 | Threshold | GUI Preset | Recall | Mean Subj Recall | TP | FN | FP | Precision | F1 | TP / min | FP / min | TP : FP Ratio | FP : TP Ratio |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **0.50** | — | 96.0% | 97.1% | 819 | 34 | 6,583 | 11.1% | 0.198 | 10.7 | 85.8 | 0.12 | 8.04 |
-| **0.55** | **Max Recall** | **94.7%** | **96.6%** | 808 | 45 | 4,895 | 14.2% | 0.246 | 10.5 | 63.8 | 0.17 | 6.06 |
-| **0.60** | **High Recall** | **91.8%** | **95.0%** | 783 | 70 | 3,612 | 17.8% | 0.298 | 10.2 | 47.1 | 0.22 | 4.61 |
-| **0.70** | **Balanced** | **86.0%** | **90.2%** | 734 | 119 | 1,839 | 28.5% | 0.428 | 9.6 | 24.0 | 0.40 | 2.51 |
-| **0.80** | **Strict** | **76.7%** | **80.4%** | 654 | 199 | 715 | 47.8% | 0.589 | 8.5 | 9.3 | 0.91 | 1.09 |
-| **0.85** | **Ultra-Strict** | **68.7%** | **67.6%** | 586 | 267 | 324 | **64.4%** | **0.665** | 7.6 | **4.2** | **1.81** | **0.55** |
+| **0.50** | — | 96.5% | 98.4% | 823 | 30 | 5,132 | 13.8% | 0.242 | 10.7 | 66.9 | 0.16 | 6.24 |
+| **0.55** | **Max Recall** | **94.3%** | **97.3%** | 804 | 49 | 3,990 | 16.8% | 0.285 | 10.5 | 52.0 | 0.20 | 4.96 |
+| **0.60** | **High Recall** | **91.6%** | **95.5%** | 781 | 72 | 3,057 | 20.3% | 0.333 | 10.2 | 39.8 | 0.26 | 3.91 |
+| **0.70** | **Balanced** | **86.4%** | **91.6%** | 737 | 116 | 1,661 | 30.7% | 0.453 | 9.6 | 21.7 | 0.44 | 2.25 |
+| **0.80** | **Strict** | **77.0%** | **82.8%** | 657 | 196 | 729 | 47.4% | 0.587 | 8.6 | 9.5 | 0.90 | 1.11 |
+| **0.85** | **Ultra-Strict** | **69.1%** | **70.8%** | 589 | 264 | 356 | **62.3%** | **0.655** | 7.7 | **4.6** | **1.65** | **0.60** |
 
-### Mode 1 Comparison: Per-Channel Only (`min_channels = 1`, No Multi-Channel Factor, $\pm 0.25\text{ s}$)
+### 7.3 Impact on Large Clinical Arrays (Rambam `Patient3`, 86 Contacts, 7 Shafts)
 
-| Threshold | Recall | Mean Subj Recall | TP | FN | FP | Precision | F1 | TP / min | FP / min | TP : FP Ratio | FP : TP Ratio |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **0.55** | 93.6% | 96.7% | 798 | 55 | 5,529 | 12.6% | 0.222 | 10.4 | 72.1 | 0.14 | 6.93 |
-| **0.60** | 91.6% | 95.5% | 781 | 72 | 4,060 | 16.1% | 0.274 | 10.2 | 52.9 | 0.19 | 5.20 |
-| **0.70** | 86.8% | 92.0% | 740 | 113 | 2,082 | 26.2% | 0.403 | 9.6 | 27.1 | 0.36 | 2.81 |
-| **0.80** | 78.5% | 84.4% | 670 | 183 | 816 | 45.1% | 0.573 | 8.7 | 10.6 | 0.82 | 1.22 |
-| **0.85** | 71.2% | 72.4% | 607 | 246 | 385 | 61.2% | 0.658 | 7.9 | 5.0 | 1.58 | 0.63 |
-
-**Heuristic validation:** Enabling the multi-channel consensus & `min_channels >= 2` filter reduces false positives by **~11–14%** across every operating point (e.g., `72.1 → 64.1 FP/min` at `0.55`, `27.1 → 24.1 FP/min` at `0.70`, `5.0 → 4.3 FP/min` at `0.85`) and boosts precision (`61.2% → 63.7%` at `0.85`) with only a ~1.5–2% recall cost — while still recovering most of the 19.2% single-channel-labeled BIDS events via two-tier hysteresis co-activation.
+Evaluated on the first 120 s of `data/rambam/Patient3_ieeg_20260716_025051.parquet` (`thr = 0.60`):
+- **Highlighted channels per candidate:** median dropped from **38.5 ch** (max 77 ch) in `v3` → **5.0 ch** (max 16 ch) in `v4` (**7.7× cleaner focal display**).
+- **Candidate rate at `0.60`:** dropped from **42.0 / min** (`v3`) → **34.5 / min** (`v4`, **−17.9% fewer noisy candidates**).
+- **Large BIDS arrays (`sub-16..25`, 52–77 ch):** FP/min at matched 92% recall dropped from **118.8 → 98.0 FP/min (−17.5%)**, and at 85% recall from **78.9 → 72.1 FP/min (−8.6%)**.
