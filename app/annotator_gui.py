@@ -75,12 +75,12 @@ LABEL_ICONS = {"IED": "🔴", "Non-IED": "🟢", "Uncertain": "🟡"}
 LABEL_SHORTCUTS = {"IED": "1", "Non-IED": "2", "Uncertain": "3"}
 SOURCE_DETECTOR = "Suspected IEDs (Multi-Sign Detector)"
 SOURCE_EXPERT = "Expert annotations (BIDS events)"
-DETECTOR_PRESETS: dict[str, tuple[float, int] | None] = {
-    "Max Recall (0.55)": (0.55, 1),
-    "High Recall (0.60)": (0.60, 1),
-    "Balanced (0.70)": (0.70, 1),
-    "Strict (0.80)": (0.80, 1),
-    "Ultra-Strict (0.85)": (0.85, 1),
+DETECTOR_PRESETS: dict[str, float | None] = {
+    "Max Recall (0.55)": 0.55,
+    "High Recall (0.60)": 0.60,
+    "Balanced (0.70)": 0.70,
+    "Strict (0.80)": 0.80,
+    "Ultra-Strict (0.85)": 0.85,
     "Custom": None,
 }
 # Exact v4 25-subject BIDS benchmark stats (76.7 min, 853 expert IEDs, smooth spatial locality, +/-0.25s).
@@ -429,45 +429,38 @@ def _static_brain(hemis: tuple[str, ...], subcortical: bool, opacity: float) -> 
 
 
 def _apply_preset() -> None:
-    vals = DETECTOR_PRESETS.get(st.session_state.get("det_preset"))
-    if vals is not None:
-        st.session_state.det_thr_slider = vals[0]
-        st.session_state.det_min_ch_slider = vals[1]
+    threshold = DETECTOR_PRESETS.get(st.session_state.get("det_preset"))
+    if threshold is not None:
+        st.session_state.det_thr_slider = threshold
 
 
-def _sync_preset_from_sliders() -> None:
-    cur = (
-        round(float(st.session_state.get("det_thr_slider", 0.60)), 2),
-        int(st.session_state.get("det_min_ch_slider", 1)),
-    )
-    matched = next((name for name, vals in DETECTOR_PRESETS.items() if vals == cur), "Custom")
+def _sync_preset_from_slider() -> None:
+    cur = round(float(st.session_state.get("det_thr_slider", 0.60)), 2)
+    matched = next((name for name, threshold in DETECTOR_PRESETS.items() if threshold == cur), "Custom")
     st.session_state.det_preset = matched
 
 
-def _render_preset_stats(thr: float, min_ch: int) -> None:
-    """Compact sidebar card showing BIDS benchmark Recall, Precision, TP/FP rates, and ratio."""
+def _render_preset_stats(thr: float) -> None:
+    """Show fixed BIDS benchmark results for the nearest measured threshold."""
     nearest_thr = min(BIDS_BENCHMARK_STATS, key=lambda t: abs(t - thr))
     s = BIDS_BENCHMARK_STATS[nearest_thr]
-    approx_note = f" (nearest benchmark: {nearest_thr:.2f})" if abs(nearest_thr - thr) > 0.005 else ""
-    ch_note = " · benchmarked with smooth spatial locality (min_ch=1)" if min_ch != 1 else ""
+    threshold_note = "Nearest measured threshold" if abs(nearest_thr - thr) > 0.005 else "Threshold"
     ratio_str = f"{s['tp_fp']:.2f} : 1" if s["tp_fp"] >= 1.0 else f"1 : {s['fp_tp']:.2f}"
+    st.caption(
+        f"BIDS benchmark · 25 subjects · 76.7 min · 853 expert events  \n"
+        f"{threshold_note}: {nearest_thr:.2f}. Results use the benchmark's default detector settings."
+    )
     st.markdown(
-        f"""
-        <div style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:8px 10px;
-                    font-size:0.80rem; line-height:1.45; margin:4px 0 8px 0; color:#0f172a;">
-          <div style="font-weight:700; margin-bottom:4px;">📊 BIDS 25-Subject Benchmark{approx_note}</div>
-          <div><b>Recall (±0.25s / ±0.50s):</b> {100*s['rec']:.1f}% / {100*s['rec50']:.1f}%
-               <span style="color:#475569;">(subj avg {100*s['subj']:.1f}%)</span></div>
-          <div><b>Precision / F1:</b> {100*s['prec']:.1f}% / {s['f1']:.3f}</div>
-          <div><b>TP rate / FP rate:</b> {s['tp_m']:.1f} / min vs {s['fp_m']:.1f} / min</div>
-          <div><b>TP : FP ratio:</b> {ratio_str}
-               <span style="color:#475569;">(TP/FP = {s['tp_fp']:.2f})</span></div>
-          <div style="color:#64748b; font-size:0.74rem; margin-top:3px;">
-            76.7 min · 853 expert IEDs{ch_note}
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+        f"**Recall**  \n"
+        f"±0.25 s: **{100 * s['rec']:.1f}%**  \n"
+        f"±0.50 s: **{100 * s['rec50']:.1f}%**  \n"
+        f"Mean per subject (±0.25 s): **{100 * s['subj']:.1f}%**\n\n"
+        f"**Other metrics (±0.25 s)**  \n"
+        f"Precision: **{100 * s['prec']:.1f}%**  \n"
+        f"F1 score: **{s['f1']:.3f}**  \n"
+        f"True positives: **{s['tp_m']:.1f}/min**  \n"
+        f"False positives: **{s['fp_m']:.1f}/min**  \n"
+        f"True : false positives: **{ratio_str}**"
     )
 
 
@@ -499,9 +492,27 @@ def _style_confidence_cell(val: float) -> str:
     return f"background-color: {bg}; color: {fg}; font-weight: 700; border-left: 3px solid {border};"
 
 
-def render_expert_confidence_overview(cands: pd.DataFrame, current_idx: int) -> None:
-    """Visual montage + color-coded table of detector confidence across all expert-annotated events."""
+def _select_overview_bar(chart_key: str, n: int) -> None:
+    points = st.session_state[chart_key].selection.point_indices
+    if points and 0 <= points[-1] < n:
+        st.session_state.pinned_event = None
+        st.session_state.idx = int(points[-1])
+
+
+def _select_overview_row(table_key: str, orig_indices: tuple[int, ...]) -> None:
+    rows = st.session_state[table_key].selection.rows
+    if rows and 0 <= rows[0] < len(orig_indices):
+        st.session_state.pinned_event = None
+        st.session_state.idx = orig_indices[rows[0]]
+
+
+def render_confidence_overview(
+    cands: pd.DataFrame, current_idx: int, labels: dict[str, str], *, expert: bool, scan_incomplete: bool
+) -> None:
+    """Show confidence and reviewer labels for the currently loaded candidates."""
     if cands.empty:
+        with st.expander("📊 Detector Confidence Overview — 0 loaded events", expanded=True):
+            st.caption("No events are available for the current source and settings.")
         return
     scores = cands["confidence_score"].to_numpy(dtype=np.float64)
     n = len(scores)
@@ -511,10 +522,10 @@ def render_expert_confidence_overview(cands: pd.DataFrame, current_idx: int) -> 
     n_70 = int((scores >= 0.70).sum())
     n_80 = int((scores >= 0.80).sum())
 
-    with st.expander(
-        f"📊 Detector Confidence Overview — all {n} expert events (median {med:.2f} · min {mn:.2f})",
-        expanded=True,
-    ):
+    count_text = f"{n} expert events" if expert else f"{n} loaded candidates"
+    with st.expander(f"📊 Detector Confidence Overview — {count_text} (median {med:.2f} · min {mn:.2f})", expanded=True):
+        if scan_incomplete:
+            st.caption("Showing candidates in the scanned range that pass the current settings; scan more to add events.")
         k = st.columns(5)
         k[0].metric("Median conf", f"{med:.2f}")
         k[1].metric("Min conf", f"{mn:.2f}")
@@ -540,7 +551,8 @@ def render_expert_confidence_overview(cands: pd.DataFrame, current_idx: int) -> 
                 hovertemplate=(
                     "<b>Event %{x}</b> (t = %{customdata[0]:.2f}s)<br>"
                     "<b>Confidence: %{y:.2f}</b><br>"
-                    "Expert ch: %{customdata[1]} · Det. ch: %{customdata[2]}<extra></extra>"
+                    f"{'Expert' if expert else 'Candidate'} ch: %{{customdata[1]}} · "
+                    "Det. ch: %{customdata[2]}<extra></extra>"
                 ),
             )
         )
@@ -565,17 +577,29 @@ def render_expert_confidence_overview(cands: pd.DataFrame, current_idx: int) -> 
             height=225,
             margin=dict(l=10, r=92, t=14, b=32),
             yaxis=dict(title="Confidence", range=[0.0, 1.05], showgrid=True, gridcolor="#eee"),
-            xaxis=dict(title="Expert Event #"),
+            xaxis=dict(title="Event #"),
             plot_bgcolor="white",
             showlegend=False,
         )
-        st.plotly_chart(fig, width="stretch", config={"displaylogo": False}, key="expert_conf_chart")
+        # A fresh selection per current event lets a previously clicked bar be selected again.
+        event_ids = tuple(cands["event_id"].astype(str))
+        selection_context = (st.session_state.ctx, current_idx, bool(st.session_state.pinned_event), event_ids)
+        chart_key = f"confidence_chart:{hash(selection_context)}"
+        st.caption("Click a bar to jump to that event.")
+        st.plotly_chart(
+            fig,
+            width="stretch",
+            config={"displaylogo": False},
+            key=chart_key,
+            on_select=lambda: _select_overview_bar(chart_key, n),
+            selection_mode="points",
+        )
 
         sort_mode = st.radio(
             "Table order",
-            ["Lowest confidence first (hardest true IEDs)", "Chronological (#1 → #N)"],
+            ["Lowest confidence first", "Chronological (#1 → #N)"],
             horizontal=True,
-            key="expert_overview_sort",
+            key="confidence_overview_sort",
         )
 
         tbl = pd.DataFrame(
@@ -591,14 +615,17 @@ def render_expert_confidence_overview(cands: pd.DataFrame, current_idx: int) -> 
                 "AMP": np.round(cands["sign_amp_slope"].to_numpy(dtype=np.float64), 2) if "sign_amp_slope" in cands.columns else np.nan,
                 "LOGHF": np.round(cands["sign_broadband"].to_numpy(dtype=np.float64), 2) if "sign_broadband" in cands.columns else np.nan,
                 "TRNS": np.round(cands["sign_transient"].to_numpy(dtype=np.float64), 2) if "sign_transient" in cands.columns else np.nan,
-                "Expert channels": [_format_channels_short(c, 4) for c in cands["channels"]],
-                "Expert label": cands["source_description"].astype(str) if "source_description" in cands.columns else "",
+                "Candidate channels": ["" if expert else ", ".join(c) for c in cands["channels"]],
+                "Expert channels": [", ".join(c) if expert else "" for c in cands["channels"]],
+                "Expert label": cands["source_description"].fillna("").astype(str).to_numpy()
+                if expert and "source_description" in cands.columns else "",
+                "Your label": [labels.get(event_id, "") for event_id in event_ids],
             }
         )
         if sort_mode.startswith("Lowest"):
             tbl = tbl.sort_values(["Confidence", "Onset (s)"], kind="stable").reset_index(drop=True)
 
-        orig_indices = tbl["_orig_idx"].to_numpy(dtype=int)
+        orig_indices = tuple(int(i) for i in tbl["_orig_idx"])
         display_df = tbl.drop(columns=["_orig_idx"])
         styled = (
             display_df.style
@@ -616,24 +643,16 @@ def render_expert_confidence_overview(cands: pd.DataFrame, current_idx: int) -> 
                 na_rep="—",
             )
         )
-        st.caption("Select any row's left checkbox to jump straight to that expert event in the trace viewer:")
-        sel = st.dataframe(
+        st.caption("Select a row's left checkbox to jump to that event in the trace viewer.")
+        table_key = f"confidence_table:{hash((selection_context, sort_mode))}"
+        st.dataframe(
             styled,
             width="stretch",
             hide_index=True,
-            on_select="rerun",
+            on_select=lambda: _select_overview_row(table_key, orig_indices),
             selection_mode="single-row",
-            key="expert_conf_table",
+            key=table_key,
         )
-        selected_rows = sel.selection.rows if sel and sel.selection else []
-        if selected_rows:
-            chosen_orig = int(orig_indices[selected_rows[0]])
-            sig = (sort_mode, chosen_orig)
-            if st.session_state.get("last_overview_sel") != sig:
-                st.session_state.last_overview_sel = sig
-                st.session_state.pinned_event = None
-                st.session_state.idx = chosen_orig
-                st.rerun()
 
 
 def render_sticky_bar(info: RecordingInfo, ev: pd.Series, pos_text: str, current_label: str | None) -> None:
@@ -662,30 +681,26 @@ def render_sticky_bar(info: RecordingInfo, ev: pd.Series, pos_text: str, current
 
 
 # --------------------------------------------------------------------------- sidebar + top patient selector
+def _preserve_parquet_settings() -> None:
+    """Keep widget state while parquet options are hidden."""
+    for key in ("parquet_layout", "parquet_time", "parquet_channel", "parquet_value", "parquet_sfreq"):
+        if key in st.session_state:
+            st.session_state[key] = st.session_state[key]
+
+
 def sidebar_data_and_patient() -> dict:
     """Foldable Data section in sidebar + Patient / Recording picker at the top of the main page."""
     sb = st.sidebar
-    with sb.expander("📂 Data", expanded=False):
-        data_dir = Path(st.text_input("Data directory", str(REPO_ROOT / "data"))).expanduser()
+    data_section = sb.expander("📂 Data", expanded=False)
+    with data_section:
+        data_dir = Path(st.text_input("Data directory", str(REPO_ROOT / "data"), key="data_directory")).expanduser()
         reviewer = st.text_input("Reviewer", getpass.getuser()).strip()
         ann_dir = Path(st.text_input("Annotations directory", str(REPO_ROOT / "outputs" / "annotations"))).expanduser()
-        st.caption("Parquet format (.parquet files only)")
-        layout = st.selectbox("Layout", ["wide", "long"], help="wide: one column per channel; long: time/channel/value")
-        time_col = st.text_input("Time column (optional)", "time")
-        ch_col = st.text_input("Channel column (long layout)", "channel", disabled=layout != "long")
-        val_col = st.text_input("Value column (long layout)", "value", disabled=layout != "long")
-        fallback = st.number_input("Fallback sfreq (Hz, 0 = none)", min_value=0.0, value=0.0, step=1.0)
 
     recordings = discover_recordings(data_dir)
-    loader_kwargs = (
-        ("layout", layout),
-        ("time_column", time_col),
-        ("channel_column", ch_col),
-        ("value_column", val_col),
-        ("fallback_sfreq", fallback or None),
-    )
 
     if not recordings:
+        _preserve_parquet_settings()
         st.title("🧠 IED Annotator")
         sb.warning(f"No .parquet / .edf recordings found in `{data_dir}`.")
         if sb.button("Generate synthetic sample recording", type="primary"):
@@ -706,13 +721,35 @@ def sidebar_data_and_patient() -> dict:
         format_func=lambda r: r.key,
         key="recording_sel",
     )
+    loader_kwargs = ()
+    if info.path.suffix.lower() in {".parquet", ".pq"}:
+        with data_section:
+            st.caption("Parquet format (.parquet files only)")
+            layout = st.selectbox(
+                "Layout", ["wide", "long"], key="parquet_layout",
+                help="wide: one column per channel; long: time/channel/value",
+            )
+            time_col = st.text_input("Time column (optional)", "time", key="parquet_time")
+            ch_col = st.text_input("Channel column (long layout)", "channel", key="parquet_channel", disabled=layout != "long")
+            val_col = st.text_input("Value column (long layout)", "value", key="parquet_value", disabled=layout != "long")
+            fallback = st.number_input(
+                "Fallback sfreq (Hz, 0 = none)", min_value=0.0, value=0.0, step=1.0, key="parquet_sfreq",
+            )
+        loader_kwargs = (
+            ("layout", layout),
+            ("time_column", time_col),
+            ("channel_column", ch_col),
+            ("value_column", val_col),
+            ("fallback_sfreq", fallback or None),
+        )
+    else:
+        _preserve_parquet_settings()
 
     with sb.expander("🎯 Candidates", expanded=True):
         sources = [SOURCE_DETECTOR, SOURCE_EXPERT] if BidsEventsDisplayer.is_available(info.path) else [SOURCE_DETECTOR]
         source = st.radio("Candidate source", sources)
 
         det_thr = 0.40
-        det_min_ch = 2
         det_use_mc = True
         det_bipolar = False
         det_signs = list(SIGN_NAMES)
@@ -722,8 +759,6 @@ def sidebar_data_and_patient() -> dict:
         if source == SOURCE_DETECTOR:
             if "det_thr_slider" not in st.session_state:
                 st.session_state.det_thr_slider = 0.60
-            if "det_min_ch_slider" not in st.session_state:
-                st.session_state.det_min_ch_slider = 1
             if "det_preset" not in st.session_state or st.session_state.det_preset not in DETECTOR_PRESETS:
                 st.session_state.det_preset = "High Recall (0.60)"
             st.selectbox(
@@ -731,7 +766,7 @@ def sidebar_data_and_patient() -> dict:
                 list(DETECTOR_PRESETS),
                 key="det_preset",
                 on_change=_apply_preset,
-                help="Quick presets calibrated on the 25-subject BIDS dataset; sliders below are always draggable.",
+                help="Quick presets calibrated on the 25-subject BIDS dataset; the threshold is always adjustable.",
             )
             det_thr = float(
                 st.slider(
@@ -740,23 +775,12 @@ def sidebar_data_and_patient() -> dict:
                     0.95,
                     step=0.01,
                     key="det_thr_slider",
-                    on_change=_sync_preset_from_sliders,
+                    on_change=_sync_preset_from_slider,
                     help="Re-filters cached peaks in <20 ms without re-scanning.",
                 )
             )
-            det_min_ch = int(
-                st.slider(
-                    "Min co-active channels",
-                    1,
-                    6,
-                    step=1,
-                    key="det_min_ch_slider",
-                    on_change=_sync_preset_from_sliders,
-                    help="Cross-channel heuristic: >=2 ignores isolated 1-channel blips (set 1 for per-channel only).",
-                )
-            )
-            if st.toggle("📊 Show preset benchmark stats", value=False, key="show_preset_stats"):
-                _render_preset_stats(det_thr, det_min_ch)
+            if st.toggle("📊 Benchmark Stats", value=False, key="show_preset_stats"):
+                _render_preset_stats(det_thr)
             det_montage = st.radio(
                 "Detector montage",
                 ["Monopolar", "Bipolar"],
@@ -797,7 +821,7 @@ def sidebar_data_and_patient() -> dict:
                 det_signs = [s for s in SIGN_NAMES if st.session_state.get(f"sign_cb_{s}", True)]
         else:
             st.caption(
-                "All expert-annotated events are shown regardless of threshold or min-channels. "
+                "All expert-annotated events are shown regardless of their detector confidence. "
                 "Confidence is computed live by the v4 spatially-local detector on each event's signal window."
             )
             det_montage = st.radio(
@@ -815,9 +839,13 @@ def sidebar_data_and_patient() -> dict:
             )
             det_signs = [s for s in SIGN_NAMES if st.session_state.get(f"sign_cb_{s}", True)]
 
-        win = float(st.number_input("Candidate window (s)", 0.05, 10.0, 0.3, step=0.05))
-
     with sb.expander("📈 Display", expanded=False):
+        win = float(
+            st.number_input(
+                "Highlighted window (s)", 0.05, 10.0, 0.3, step=0.05,
+                help="Duration of the highlighted candidate interval, centered on its detection or expert mark.",
+            )
+        )
         pad = st.slider("Context padding ± (s)", 0.5, 10.0, 2.0, 0.5)
         montage = st.radio(
             "Montage",
@@ -847,7 +875,6 @@ def sidebar_data_and_patient() -> dict:
         ann_dir=ann_dir,
         source=source,
         det_thr=det_thr,
-        det_min_ch=det_min_ch,
         det_use_mc=det_use_mc,
         det_bipolar=det_bipolar,
         det_signs=tuple(det_signs),
@@ -1407,7 +1434,6 @@ def main() -> None:
             bipolar=cfg["det_bipolar"],
             line_freq=det_line,
             use_multichannel_factor=cfg["det_use_mc"],
-            min_channels=cfg["det_min_ch"],
             active_signs=cfg["det_signs"],
             confidence_threshold=cfg["det_thr"],
         )
@@ -1462,7 +1488,6 @@ def main() -> None:
     ctx = (store_key, reviewer, cfg["source"])
     filter_sig = (
         cfg["det_thr"],
-        cfg["det_min_ch"],
         cfg["det_use_mc"],
         cfg["det_signs"],
         cfg["det_bipolar"],
@@ -1542,11 +1567,12 @@ def main() -> None:
     if n == 0 and pinned is None:
         if can_scan_more:
             st.info(
-                "No suspected IEDs passed the current threshold / min-channels in the scanned range so far. "
-                "Lower the **Confidence threshold**, reduce **Min co-active channels**, or click **⏩ Scan** above."
+                "No suspected IEDs passed the current threshold in the scanned range so far. "
+                "Lower the **Confidence threshold** or click **⏩ Scan** above."
             )
         else:
             st.info("This recording has no candidate events for the selected source and thresholds.")
+        render_confidence_overview(cands, -1, done, expert=cfg["source"] == SOURCE_EXPERT, scan_incomplete=can_scan_more)
         st.stop()
 
     if pinned is not None:
@@ -1649,8 +1675,9 @@ def main() -> None:
         format_func=lambda eid: jump_labels.get(eid, eid),
     )
 
-    if cfg["source"] == SOURCE_EXPERT:
-        render_expert_confidence_overview(cands, idx)
+    render_confidence_overview(
+        cands, -1 if pinned is not None else idx, done, expert=cfg["source"] == SOURCE_EXPERT, scan_incomplete=can_scan_more
+    )
 
     df = store.df
     with st.expander(f"Annotations for this recording ({len(df)})", expanded=False):
