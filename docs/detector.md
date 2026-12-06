@@ -138,7 +138,7 @@ Cached once per recording (`_build_locality_matrix_cached`, with $W_{ii} = 0$):
 | `coactive_score` / `coactive_large_score` | `0.36` / `0.44` | Minimum local co-activation floor (small $< 16\text{ ch}$ vs large $\ge 16\text{ ch}$ arrays) |
 | `coactive_rel_frac` / `coactive_large_rel_frac` / `coactive_bg_margin` | `0.42` / `0.50` / `0.12` | Relative-to-$s_1$ and above-median background margins for focal channel display |
 | `distant_member_score` / `distant_member_rel_frac` / `distant_member_bg_margin` | `0.60` / `0.78` / `0.22` | Stricter prominence criteria for distant ($W_{bj} < 0.30$) contacts to join `channels` |
-| `use_multichannel_factor` / `min_channels` | `True` / `1` | Smooth spatial-locality multiplier (hard `min_channels >= 2` optional via GUI slider) |
+| `use_multichannel_factor` / `min_channels` | `True` / `1` | Smooth spatial-locality multiplier and optional hard channel-count filter; the GUI uses `min_channels = 1` |
 | `single_channel_factor` | `0.55` | Lower asymptote of smooth spatial-locality multiplier for unsupported 1-ch peaks |
 | `n_channel_ref` / `n_channel_penalty_k` | `12` / `0.08` | Reference channel count and slope for $N$-channel extreme-value adjustment |
 | `same_shaft_min_array` / `cross_shaft_only_factor` | `20` / `0.72` | Large-array penalty when local support $s_{2,\text{loc}} < 0.35$ |

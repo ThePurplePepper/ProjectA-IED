@@ -1,0 +1,208 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+from streamlit.testing.v1 import AppTest
+
+from ied_detector.data_loader import write_parquet_recording
+
+
+APP = Path(__file__).resolve().parents[1] / "app" / "annotator_gui.py"
+
+
+def write_edf(path: Path, data: np.ndarray, sfreq: int) -> None:
+    def field(value: object, width: int) -> bytes:
+        return str(value).encode("ascii").ljust(width, b" ")
+
+    n_channels, n_samples = data.shape
+    header = b"".join(
+        field(value, width)
+        for value, width in (
+            ("0", 8), ("test", 80), ("test", 80), ("01.01.01", 8), ("01.01.01", 8),
+            (256 + 256 * n_channels, 8), ("", 44), (1, 8), (n_samples / sfreq, 8), (n_channels, 4),
+        )
+    )
+    for values, width in (
+        ([f"A{i + 1}" for i in range(n_channels)], 16),
+        ([""] * n_channels, 80),
+        (["uV"] * n_channels, 8),
+        ([-1000] * n_channels, 8),
+        ([1000] * n_channels, 8),
+        ([-32768] * n_channels, 8),
+        ([32767] * n_channels, 8),
+        ([""] * n_channels, 80),
+        ([n_samples] * n_channels, 8),
+        ([""] * n_channels, 32),
+    ):
+        header += b"".join(field(value, width) for value in values)
+    path.write_bytes(header + data.astype("<i2").tobytes())
+
+
+class AnnotatorSidebarTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        rng = np.random.default_rng(42)
+        signal = rng.normal(0, 1000, (2, 256 * 4)).astype(np.int16)
+        signal[:, 500:505] += 5000
+        write_edf(root / "bids_ieeg.edf", signal, 256)
+        (root / "bids_events.tsv").write_text(
+            "onset\tduration\ttrial_type\n1.0\t0\tIED\n2.0\t0\tIED\n3.0\t0\tIED\n"
+        )
+        write_parquet_recording(root / "patient.parquet", signal.astype(float), ["A1", "A2"], 256)
+        self.app = AppTest.from_file(APP, default_timeout=60)
+        self.app.session_state["data_directory"] = str(root)
+        self.app.run()
+        self.assertFalse(self.app.exception)
+        next(w for w in self.app.sidebar.text_input if w.label == "Annotations directory").set_value(
+            str(root / "annotations")
+        ).run()
+        self.assertFalse(self.app.exception)
+
+    def select_overview(self, prefix: str, selection: dict) -> None:
+        app = self.app
+        elements = app.get("plotly_chart") if prefix == "confidence_chart:" else app.dataframe
+        widget = next(e for e in elements if e.key and e.key.startswith(prefix))
+        states = app._tree.get_widget_states()
+        state = states.widgets.add()
+        state.id = widget.proto.id
+        state.string_value = json.dumps({"selection": selection})
+        app._run(states)
+        self.assertFalse(app.exception)
+
+    def overview_table(self):
+        return next(e for e in self.app.dataframe if e.key and e.key.startswith("confidence_table:")).value
+
+    def test_recording_source_and_display_controls(self) -> None:
+        app = self.app
+        self.assertNotIn("Layout", [w.label for w in app.sidebar.selectbox])
+        self.assertNotIn("Fallback sfreq (Hz, 0 = none)", [w.label for w in app.sidebar.number_input])
+        self.assertNotIn("Min co-active channels", [w.label for w in app.sidebar.slider])
+        self.assertIn("Highlighted window (s)", [w.label for w in app.sidebar.expander[2].number_input])
+
+        app.sidebar.radio[0].set_value("Expert annotations (BIDS events)").run()
+        self.assertFalse(app.exception)
+        app.sidebar.number_input[0].set_value(0.6).run()
+        self.assertFalse(app.exception)
+        duration = next(metric for metric in app.metric if metric.label == "Duration (s)")
+        self.assertEqual(duration.value, "0.600")
+
+        app.selectbox(key="recording_sel").select_index(1).run()
+        self.assertFalse(app.exception)
+        self.assertIn("Layout", [w.label for w in app.sidebar.selectbox])
+        self.assertTrue(any("Parquet format (.parquet files only)" in c.value for c in app.sidebar.caption))
+        self.assertEqual(app.sidebar.radio[0].options, ["Suspected IEDs (Multi-Sign Detector)"])
+        duration = next(metric for metric in app.metric if metric.label == "Duration (s)")
+        self.assertEqual(duration.value, "0.600")
+        app.text_input(key="parquet_time").set_value("timestamps").run()
+        self.assertFalse(app.exception)
+        app.selectbox(key="recording_sel").select_index(0).run()
+        self.assertFalse(app.exception)
+        self.assertNotIn("Layout", [w.label for w in app.sidebar.selectbox])
+        app.selectbox(key="recording_sel").select_index(1).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.text_input(key="parquet_time").value, "timestamps")
+
+    def test_benchmark_and_preset(self) -> None:
+        app = self.app
+        app.toggle(key="show_preset_stats").set_value(True).run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any("Threshold: 0.60" in c.value for c in app.sidebar.caption))
+        self.assertTrue(any("False positives:" in m.value for m in app.sidebar.markdown))
+        app.slider(key="det_thr_slider").set_value(0.62).run()
+        self.assertEqual(app.selectbox(key="det_preset").value, "Custom")
+        self.assertTrue(any("Nearest measured threshold: 0.60" in c.value for c in app.sidebar.caption))
+        app.selectbox(key="det_preset").select("Strict (0.80)").run()
+        self.assertEqual(app.slider(key="det_thr_slider").value, 0.8)
+        self.assertTrue(any("Threshold: 0.80" in c.value for c in app.sidebar.caption))
+
+    def test_expert_chart_selection_navigates_after_other_navigation(self) -> None:
+        app = self.app
+        app.sidebar.radio[0].set_value("Expert annotations (BIDS events)").run()
+        self.assertFalse(app.exception)
+
+        def click_bar(index: int) -> None:
+            self.select_overview("confidence_chart:", {
+                "points": [{"curve_number": 0, "point_index": index}],
+                "point_indices": [index],
+                "box": [],
+                "lasso": [],
+            })
+
+        click_bar(2)
+        self.assertEqual(app.session_state["idx"], 2)
+        self.assertEqual(next(m for m in app.metric if m.label == "Event").value, "3 / 3")
+
+        app.radio(key="confidence_overview_sort").set_value("Chronological (#1 → #N)").run()
+        app.button(key="btn_prev").click().run()
+        self.assertEqual(app.session_state["idx"], 1)
+        click_bar(2)
+        self.assertEqual(app.session_state["idx"], 2)
+
+        app.selectbox(key="recording_sel").select_index(1).run()
+        app.selectbox(key="recording_sel").select_index(0).run()
+        app.sidebar.radio[0].set_value("Expert annotations (BIDS events)").run()
+        self.assertEqual(app.session_state["idx"], 0)
+        click_bar(1)
+        self.assertEqual(app.session_state["idx"], 1)
+
+    def test_overview_labels_and_navigation_for_each_source(self) -> None:
+        app = self.app
+        app.slider(key="det_thr_slider").set_value(0.35).run()
+        for recording, expert in ((0, False), (0, True), (1, False)):
+            with self.subTest(recording=recording, expert=expert):
+                app.selectbox(key="recording_sel").select_index(recording).run()
+                if expert:
+                    app.sidebar.radio[0].set_value("Expert annotations (BIDS events)").run()
+                elif recording == 0:
+                    app.sidebar.radio[0].set_value("Suspected IEDs (Multi-Sign Detector)").run()
+                if not expert:
+                    app.slider(key="det_thr_slider").set_value(0.35).run()
+                self.assertFalse(app.exception)
+                table = self.overview_table()
+                self.assertGreater(len(table), 1)
+                self.assertTrue((table["Your label"] == "").all())
+                self.assertTrue((table["Expert label"] == ("IED" if expert else "")).all())
+                self.assertTrue((table["Candidate channels"] == "").all() if expert else
+                                (table["Expert channels"] == "").all())
+                self.assertTrue(any(("expert events" if expert else "loaded candidates") in e.label
+                                    for e in app.expander if "Detector Confidence Overview" in e.label))
+
+                target = int(table.iloc[-1]["#"]) - 1
+                self.select_overview("confidence_table:", {"rows": [len(table) - 1]})
+                self.assertEqual(app.session_state["idx"], target)
+                app.button(key="btn_ied").click().run()
+                table = self.overview_table()
+                self.assertEqual(table.loc[table["#"] == target + 1, "Your label"].iloc[0], "IED")
+                reviewer = next(w for w in app.sidebar.text_input if w.label == "Reviewer")
+                old_reviewer = reviewer.value
+                reviewer.set_value("another-reviewer").run()
+                self.assertTrue((self.overview_table()["Your label"] == "").all())
+                next(w for w in app.sidebar.text_input if w.label == "Reviewer").set_value(old_reviewer).run()
+                self.assertEqual(
+                    self.overview_table().loc[self.overview_table()["#"] == target + 1, "Your label"].iloc[0],
+                    "IED",
+                )
+                self.select_overview("confidence_chart:", {
+                    "points": [{"curve_number": 0, "point_index": target}],
+                    "point_indices": [target],
+                    "box": [],
+                    "lasso": [],
+                })
+                self.assertEqual(app.session_state["idx"], target)
+                app.button(key="btn_clear").click().run()
+                table = self.overview_table()
+                self.assertEqual(table.loc[table["#"] == target + 1, "Your label"].iloc[0], "")
+
+    def test_overview_with_no_candidates(self) -> None:
+        app = self.app
+        app.slider(key="det_thr_slider").set_value(0.95).run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any("Detector Confidence Overview — 0 loaded events" in e.label for e in app.expander))
+
+
+if __name__ == "__main__":
+    unittest.main()
