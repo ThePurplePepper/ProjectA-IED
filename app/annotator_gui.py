@@ -42,6 +42,7 @@ from ied_detector.signal_utils import (
     is_bipolar_name,
     notch,
     robust_scale,
+    select_event_neighborhood,
     shaft_of,
     spectral_summary,
     to_bipolar,
@@ -899,7 +900,25 @@ def channel_selector(pool: list[str], compute: bool, positions: pd.DataFrame | N
         allowed = spatial_filter(positions)
         options = [ch for s in chosen_shafts for ch in shafts[s] if allowed is None or ch in allowed]
         label = "Contacts (bipolar pairs computed from these)" if compute else "Channels"
-        return st.multiselect(label, options, default=options)
+        selected = st.multiselect(label, options, default=options)
+        st.radio(
+            "Display mode",
+            ["Event neighborhood", "All selected channels"],
+            index=0,
+            key="channel_display_mode",
+            help="Neighborhood changes only what is plotted. It never changes candidate detection or annotations.",
+        )
+        st.number_input(
+            "Adjacent contacts per side",
+            min_value=0,
+            max_value=20,
+            value=1,
+            step=1,
+            key="channel_neighborhood_size",
+            help="Number of neighboring contacts or bipolar derivations shown on each side.",
+            disabled=st.session_state.get("channel_display_mode") == "All selected channels",
+        )
+        return selected
 
 
 # --------------------------------------------------------------------------- signal + plot
@@ -911,10 +930,37 @@ def prepare_traces(recording: Recording, event: pd.Series, channels: list[str], 
     tmin = event.onset_sec - cfg["pad"]
     tmax = event.onset_sec + event.duration_sec + cfg["pad"]
     margin = FILTER_MARGIN_SEC if (cfg["bandpass"] or cfg["notch"]) else 0.0
-    times, data, names = recording.get_window(tmin - margin, tmax + margin, channels)
+    pair_names = [ch for ch in channels if is_bipolar_name(ch)]
+    if compute_bipolar and pair_names:
+        pair_list: list[tuple[str, str]] = []
+        seen_pairs: set[frozenset[str]] = set()
+        input_names: list[str] = []
+        for name in pair_names:
+            parts = bipolar_parts(name)
+            if parts is None:
+                continue
+            pair_key = frozenset(parts)
+            if pair_key in seen_pairs:
+                continue
+            seen_pairs.add(pair_key)
+            pair_list.append(parts)
+            for contact in parts:
+                if contact not in input_names:
+                    input_names.append(contact)
+        if not pair_list:
+            return np.array([]), np.empty((0, 0)), np.empty((0, 0)), []
+        times, data, names = recording.get_window(tmin - margin, tmax + margin, input_names)
+        idx = {name: i for i, name in enumerate(names)}
+        pair_data = np.vstack([data[idx[a]] - data[idx[b]] for a, b in pair_list])
+        pair_output_names = [f"{a}-{b}" for a, b in pair_list]
+        data = pair_data
+        names = pair_output_names
+    else:
+        times, data, names = recording.get_window(tmin - margin, tmax + margin, channels)
+        data = data.astype(np.float64)
+        if compute_bipolar:
+            data, names, _ = to_bipolar(data, names)
     data = data.astype(np.float64)
-    if compute_bipolar:
-        data, names, _ = to_bipolar(data, names)
     raw = data
     if data.size and cfg["bandpass"]:
         data = bandpass(data, recording.sfreq, *cfg["bandpass"])
@@ -1098,7 +1144,11 @@ def render_traces(recording: Recording, ev: pd.Series, channels: list[str], comp
 
 def displayed_names(channels: list[str], compute_bipolar: bool) -> list[str]:
     """Trace names the viewer shows for ``channels`` (same rule as ``prepare_traces``)."""
-    return [f"{a}-{b}" for a, b in bipolar_pairs(channels)] if compute_bipolar else list(channels)
+    if compute_bipolar:
+        if channels and all(is_bipolar_name(ch) for ch in channels):
+            return list(channels)
+        return [f"{a}-{b}" for a, b in bipolar_pairs(channels)]
+    return list(channels)
 
 
 def render_brain(info: RecordingInfo, electrodes: pd.DataFrame | None, pool: list[str], channels: list[str],
@@ -1583,14 +1633,39 @@ def main() -> None:
         extra_ch = f" · All channels: {', '.join(ev.channels)}" if len(ev.channels) > 5 else ""
         st.caption(f"Detector / source details: **{ev.description}**{extra_ch}")
 
+    display_channels = list(channels)
+    display_mode = st.session_state.get("channel_display_mode", "Event neighborhood")
+    if display_mode == "Event neighborhood":
+        neighborhood = select_event_neighborhood(
+            list(ev.channels),
+            pool,
+            channels,
+            "bipolar" if cfg["bipolar"] else "monopolar",
+            int(st.session_state.get("channel_neighborhood_size", 1)),
+            computed_bipolar=compute_bipolar,
+        )
+        display_channels = neighborhood.channels
+        if neighborhood.status != "ok":
+            st.warning(neighborhood.message)
+        st.caption(
+            f"Active display: **Event neighborhood** · "
+            f"**{len(display_channels)} displayed traces** / **{len(channels)} selected traces**. "
+            "Omitted channels may still contain relevant activity."
+        )
+    else:
+        st.caption(
+            f"Active display: **All selected channels** · "
+            f"**{len(display_channels)} displayed traces** / **{len(channels)} selected traces**."
+        )
+
     # ---- plot (only the open tab is rendered, so the 3D view costs nothing while reviewing traces)
     tab_traces, tab_brain = st.tabs(["📈 Traces", "🧠 3D brain"], key="view_tab", on_change="rerun")
     if tab_traces.open:
         with tab_traces:
-            render_traces(recording, ev, channels, compute_bipolar, cfg)
+            render_traces(recording, ev, display_channels, compute_bipolar, cfg)
     if tab_brain.open:
         with tab_brain:
-            render_brain(info, electrodes, pool, channels, compute_bipolar, ev)
+            render_brain(info, electrodes, pool, display_channels, compute_bipolar, ev)
 
     # ---- annotation controls
     ev_dict = {
