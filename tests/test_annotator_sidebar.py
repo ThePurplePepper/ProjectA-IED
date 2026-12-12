@@ -111,6 +111,20 @@ class AnnotatorSidebarTest(unittest.TestCase):
         self.assertFalse(app.error)
         self.assertNotIn("Layout", [w.label for w in app.sidebar.selectbox])
 
+    def test_channel_display_mode_defaults_and_switches_without_scan(self) -> None:
+        app = self.app
+        mode = app.radio(key="channel_display_mode")
+        self.assertEqual(mode.value, "Event neighborhood")
+        neighborhood = app.sidebar.number_input
+        size = next(w for w in neighborhood if w.label == "Adjacent contacts per side")
+        self.assertEqual(size.value, 1)
+
+        mode.set_value("All selected channels").run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.radio(key="channel_display_mode").value, "All selected channels")
+        size = next(w for w in app.sidebar.number_input if w.label == "Adjacent contacts per side")
+        self.assertTrue(size.disabled)
+
     def test_benchmark_and_preset(self) -> None:
         app = self.app
         app.toggle(key="show_preset_stats").set_value(True).run()

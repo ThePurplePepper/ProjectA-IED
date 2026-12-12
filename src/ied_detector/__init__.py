@@ -39,6 +39,7 @@ from ied_detector.spatial import (
     load_brain_assets,
     load_electrodes,
 )
+from ied_detector.signal_utils import ChannelSelection, select_display_channels, select_event_neighborhood
 
 __all__ = [
     "LABELS",
@@ -51,6 +52,7 @@ __all__ = [
     "BaseRecordingLoader",
     "BidsEventsDisplayer",
     "BrainAssets",
+    "ChannelSelection",
     "DetectorConfig",
     "DummyDisplayer",
     "EdfLoader",
@@ -73,4 +75,6 @@ __all__ = [
     "scan_chunk",
     "scan_range",
     "score_events",
+    "select_display_channels",
+    "select_event_neighborhood",
 ]
