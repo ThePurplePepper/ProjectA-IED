@@ -286,9 +286,9 @@ components.html(
 
 # --------------------------------------------------------------------------- cached helpers
 @st.cache_resource(max_entries=4, show_spinner="Loading recording…")
-def _load(path: str, mtime: float, subject_id: str, recording_id: str, loader_kwargs: tuple) -> Recording:
+def _load(path: str, mtime: float, subject_id: str, recording_id: str) -> Recording:
     info = RecordingInfo(subject_id=subject_id, recording_id=recording_id, path=Path(path))
-    return load_recording(info, **dict(loader_kwargs))
+    return load_recording(info)
 
 
 @st.cache_data(max_entries=16, show_spinner="Scoring expert annotations with detector…")
@@ -681,13 +681,6 @@ def render_sticky_bar(info: RecordingInfo, ev: pd.Series, pos_text: str, current
 
 
 # --------------------------------------------------------------------------- sidebar + top patient selector
-def _preserve_parquet_settings() -> None:
-    """Keep widget state while parquet options are hidden."""
-    for key in ("parquet_layout", "parquet_time", "parquet_channel", "parquet_value", "parquet_sfreq"):
-        if key in st.session_state:
-            st.session_state[key] = st.session_state[key]
-
-
 def sidebar_data_and_patient() -> dict:
     """Foldable Data section in sidebar + Patient / Recording picker at the top of the main page."""
     sb = st.sidebar
@@ -700,7 +693,6 @@ def sidebar_data_and_patient() -> dict:
     recordings = discover_recordings(data_dir)
 
     if not recordings:
-        _preserve_parquet_settings()
         st.title("🧠 IED Annotator")
         sb.warning(f"No .parquet / .edf recordings found in `{data_dir}`.")
         if sb.button("Generate synthetic sample recording", type="primary"):
@@ -721,30 +713,6 @@ def sidebar_data_and_patient() -> dict:
         format_func=lambda r: r.key,
         key="recording_sel",
     )
-    loader_kwargs = ()
-    if info.path.suffix.lower() in {".parquet", ".pq"}:
-        with data_section:
-            st.caption("Parquet format (.parquet files only)")
-            layout = st.selectbox(
-                "Layout", ["wide", "long"], key="parquet_layout",
-                help="wide: one column per channel; long: time/channel/value",
-            )
-            time_col = st.text_input("Time column (optional)", "time", key="parquet_time")
-            ch_col = st.text_input("Channel column (long layout)", "channel", key="parquet_channel", disabled=layout != "long")
-            val_col = st.text_input("Value column (long layout)", "value", key="parquet_value", disabled=layout != "long")
-            fallback = st.number_input(
-                "Fallback sfreq (Hz, 0 = none)", min_value=0.0, value=0.0, step=1.0, key="parquet_sfreq",
-            )
-        loader_kwargs = (
-            ("layout", layout),
-            ("time_column", time_col),
-            ("channel_column", ch_col),
-            ("value_column", val_col),
-            ("fallback_sfreq", fallback or None),
-        )
-    else:
-        _preserve_parquet_settings()
-
     with sb.expander("🎯 Candidates", expanded=True):
         sources = [SOURCE_DETECTOR, SOURCE_EXPERT] if BidsEventsDisplayer.is_available(info.path) else [SOURCE_DETECTOR]
         source = st.radio("Candidate source", sources)
@@ -870,7 +838,6 @@ def sidebar_data_and_patient() -> dict:
 
     return dict(
         info=info,
-        loader_kwargs=loader_kwargs,
         reviewer=reviewer,
         ann_dir=ann_dir,
         source=source,
@@ -1384,7 +1351,7 @@ def main() -> None:
     mtime = info.path.stat().st_mtime
 
     try:
-        recording = _load(str(info.path), mtime, info.subject_id, info.recording_id, cfg["loader_kwargs"])
+        recording = _load(str(info.path), mtime, info.subject_id, info.recording_id)
     except Exception as exc:  # noqa: BLE001 - surface any loader error in the UI
         st.error(f"Failed to load `{info.path}`: {exc}")
         st.stop()

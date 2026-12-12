@@ -92,19 +92,24 @@ class AnnotatorSidebarTest(unittest.TestCase):
 
         app.selectbox(key="recording_sel").select_index(1).run()
         self.assertFalse(app.exception)
-        self.assertIn("Layout", [w.label for w in app.sidebar.selectbox])
-        self.assertTrue(any("Parquet format (.parquet files only)" in c.value for c in app.sidebar.caption))
+        self.assertFalse(app.error)
+        self.assertNotIn("Layout", [w.label for w in app.sidebar.selectbox])
+        self.assertFalse(any("Parquet format (.parquet files only)" in c.value for c in app.sidebar.caption))
+        self.assertTrue(
+            {"Time column (optional)", "Channel column (long layout)", "Value column (long layout)"}
+            .isdisjoint(w.label for w in app.sidebar.text_input)
+        )
+        self.assertNotIn("Fallback sfreq (Hz, 0 = none)", [w.label for w in app.sidebar.number_input])
         self.assertEqual(app.sidebar.radio[0].options, ["Suspected IEDs (Multi-Sign Detector)"])
         duration = next(metric for metric in app.metric if metric.label == "Duration (s)")
         self.assertEqual(duration.value, "0.600")
-        app.text_input(key="parquet_time").set_value("timestamps").run()
-        self.assertFalse(app.exception)
         app.selectbox(key="recording_sel").select_index(0).run()
         self.assertFalse(app.exception)
         self.assertNotIn("Layout", [w.label for w in app.sidebar.selectbox])
         app.selectbox(key="recording_sel").select_index(1).run()
         self.assertFalse(app.exception)
-        self.assertEqual(app.text_input(key="parquet_time").value, "timestamps")
+        self.assertFalse(app.error)
+        self.assertNotIn("Layout", [w.label for w in app.sidebar.selectbox])
 
     def test_benchmark_and_preset(self) -> None:
         app = self.app
