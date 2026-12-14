@@ -16,6 +16,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 from plotly.colors import qualitative
 from brain_view import TEMPLATE_NOTE, brain_figure, cortex_traces, electrode_traces, subcortical_traces
+from trace_zoom import trace_zoom_bridge
 
 from ied_detector.annotation_store import LABELS, AnnotationStore
 from ied_detector.data_loader import (
@@ -726,19 +727,38 @@ def render_sticky_bar(info: RecordingInfo, ev: pd.Series, pos_text: str, current
     )
 
 
-def render_event_distribution(cands: pd.DataFrame, *, expert: bool, coverage: str) -> None:
+def _select_distribution_electrode(electrodes: tuple[str, ...]) -> None:
+    points = st.session_state.event_location_distribution.selection.points
+    if points:
+        index = points[0].get("point_index")
+        if isinstance(index, int) and 0 <= index < len(electrodes):
+            st.session_state.distribution_electrode = electrodes[index]
+
+
+def _reset_distribution_electrode() -> None:
+    st.session_state.distribution_electrode = None
+
+
+def render_event_distribution(cands: pd.DataFrame, *, expert: bool, coverage: str, context: tuple) -> None:
+    if st.session_state.get("distribution_context") != context:
+        st.session_state.distribution_context = context
+        _reset_distribution_electrode()
     with st.expander("📊 Event location distribution", expanded=False):
         source = "expert events" if expert else "proposed events"
         st.caption(
             f"{len(cands)} {source} · {coverage}. "
             "Counts include all loaded events for the current candidate settings, not just reviewed events "
             "or visible traces. Each event counts once per associated channel; multi-channel events contribute "
-            "to multiple segments. Bipolar labels denote pairs, not individual-contact localization."
+            "to multiple counts. Bipolar labels denote pairs, not individual-contact localization."
         )
+        counts = event_location_counts(cands)
+        electrode = st.session_state.get("distribution_electrode")
+        if electrode is not None and electrode not in counts["electrode"].values:
+            _reset_distribution_electrode()
+            electrode = None
         missing = sum(not any(str(ch).strip() for ch in channels) for channels in cands["channels"])
         if missing:
             st.caption(f"{missing} events have no channel information and are not represented in the bars.")
-        counts = event_location_counts(cands)
         if counts.empty:
             st.info("No event locations available for the current candidate settings.")
             return
@@ -747,35 +767,55 @@ def render_event_distribution(cands: pd.DataFrame, *, expert: bool, coverage: st
             return tuple(int(part) if part.isdigit() else part for part in re.split(r"(\d+)", label))
 
         electrodes = sorted(counts["electrode"].unique(), key=natural_key)
-        contacts = sorted(counts["contact"].unique(), key=natural_key)
         fig = go.Figure()
-        for contact in contacts:
-            segment = counts[counts["contact"] == contact]
-            numbers = re.findall(r"\d+", contact)
-            color_index = int(numbers[0]) - 1 if numbers else 0
+        if electrode is None:
+            totals = counts.groupby("electrode")["events"].sum().reindex(electrodes)
             fig.add_bar(
-                x=segment["electrode"].tolist(),
-                y=segment["events"].tolist(),
-                name=contact,
-                text=segment["channel"].tolist(),
-                textposition="inside",
-                textangle=0,
-                insidetextanchor="middle",
-                customdata=segment[["channel"]].values.tolist(),
-                marker=dict(color=qualitative.Safe[color_index % len(qualitative.Safe)], line=dict(color="white", width=1)),
-                hovertemplate="Electrode: %{x}<br>Channel: %{customdata[0]}<br>Events: %{y}<extra></extra>",
+                x=electrodes,
+                y=totals.tolist(),
+                text=totals.tolist(),
+                textposition="outside",
+                marker_color=TRACE_COLOR,
+                hovertemplate="Electrode: %{x}<br>Event–channel associations: %{y}<br>Click to view contacts<extra></extra>",
             )
+            st.caption("Click an electrode bar to explore its contacts or bipolar pairs.")
+            axis_title, categories = "Electrode", electrodes
+        else:
+            st.button("← All electrodes", key="distribution_back", on_click=_reset_distribution_electrode)
+            st.markdown(f"**Electrode {electrode} — contacts / bipolar pairs**")
+            counts = counts[counts["electrode"] == electrode].copy()
+            counts = counts.iloc[sorted(range(len(counts)), key=lambda i: natural_key(counts.iloc[i]["contact"]))]
+            colors = []
+            for contact in counts["contact"]:
+                numbers = re.findall(r"\d+", contact)
+                color_index = int(numbers[0]) - 1 if numbers else 0
+                colors.append(qualitative.Safe[color_index % len(qualitative.Safe)])
+            fig.add_bar(
+                x=counts["contact"].tolist(),
+                y=counts["events"].tolist(),
+                text=counts["events"].tolist(),
+                textposition="outside",
+                customdata=counts[["channel"]].values.tolist(),
+                marker_color=colors,
+                hovertemplate="Channel: %{customdata[0]}<br>Events: %{y}<extra></extra>",
+            )
+            axis_title, categories = "Contact / bipolar pair", counts["contact"].tolist()
         fig.update_layout(
-            barmode="stack",
             height=380,
             margin=dict(l=10, r=10, t=15, b=55),
             showlegend=False,
-            uniformtext=dict(minsize=10, mode="hide"),
-            xaxis=dict(title="Electrode", type="category", categoryorder="array", categoryarray=electrodes),
+            xaxis=dict(title=axis_title, type="category", categoryorder="array", categoryarray=categories),
             yaxis=dict(title="Event–channel associations", rangemode="tozero", tickformat=",d"),
         )
-        st.plotly_chart(fig, width="stretch", config={"displaylogo": False}, key="event_location_distribution")
-        st.caption("Small segments hide their labels to avoid overlap; hover for channel names and exact counts.")
+        if electrode is None:
+            st.plotly_chart(
+                fig, width="stretch", config={"displaylogo": False}, key="event_location_distribution",
+                on_select=lambda: _select_distribution_electrode(tuple(electrodes)), selection_mode="points",
+            )
+        else:
+            st.plotly_chart(
+                fig, width="stretch", config={"displaylogo": False}, key=f"event_location_contacts:{electrode}",
+            )
         with st.expander("Exact location counts", expanded=False):
             st.dataframe(
                 counts[["electrode", "channel", "events"]].rename(
@@ -923,7 +963,7 @@ def sidebar_data_and_patient() -> dict:
                 help="Duration of the highlighted candidate interval, centered on its detection or expert mark.",
             )
             pad = st.number_input(
-                "Context padding ± (s)", 0.5, 10.0, 1.0, step=0.5, format="%.1f", key="display_padding",
+                "Context padding ± (s)", 0.5, 10.0, 1.0, step=0.5, format="%.2f", key="display_padding",
             )
             gain = st.number_input(
                 "Gain", 0.1, 10.0, 2.0, step=0.1, format="%.1f", key="display_gain",
@@ -1210,8 +1250,15 @@ def build_figure(times, data, raw, names, event: pd.Series, cfg: dict) -> go.Fig
         # Keep Plotly's legend mounted inside the plot area (hidden via JS) so clicking left y-axis
         # channel names triggers Plotly's native trace toggle while giving traces full horizontal width.
         legend=dict(x=1.0, xanchor="right", y=1.0, bgcolor="rgba(0,0,0,0)", itemsizing="constant"),
-        xaxis=dict(title="Time (s)", showgrid=True, gridcolor="#eee", zeroline=False),
+        dragmode="zoom",
+        xaxis=dict(
+            title="Time (s)", showgrid=True, gridcolor="#eee", zeroline=False,
+            range=[event.onset_sec - cfg["pad"], event.onset_sec + event.duration_sec + cfg["pad"]],
+            autorange=False,
+            uirevision=f"{event.event_id}:{cfg['pad']}:{st.session_state.get('trace_zoom_revision', 0)}",
+        ),
         yaxis=dict(
+            fixedrange=True,
             tickvals=offsets,
             ticktext=tick_labels,
             tickfont=dict(size=16),
@@ -1267,10 +1314,23 @@ def render_traces(recording: Recording, ev: pd.Series, channels: list[str], comp
     if not names:
         st.warning("No bipolar pairs can be formed from the selected channels.")
         return
-    st.plotly_chart(
-        build_figure(times, data, raw, names, ev, cfg),
-        width="stretch",
-        config={"scrollZoom": True, "displaylogo": False},
+    with st.container(key="trace_viewer"):
+        st.plotly_chart(
+            build_figure(times, data, raw, names, ev, cfg),
+            width="stretch",
+            key="trace_plot",
+            config={
+                "scrollZoom": True, "displaylogo": False,
+                "modeBarButtonsToRemove": ["autoScale2d", "pan2d", "select2d", "lasso2d"],
+            },
+        )
+    trace_zoom_bridge(
+        context=f"{recording.info.path}:{ev.event_id}",
+        onset=float(ev.onset_sec), duration=float(ev.duration_sec), padding=cfg["pad"],
+    )
+    st.caption(
+        "Touchpad/scroll or drag to zoom in time: adjusts context padding around the event (±0.5–10 s). "
+        "Home (Reset axes) or double-click resets padding to ±1 s. Gain and row height stay unchanged."
     )
     st.caption(plot_caption(recording.sfreq, raw, cfg, compute_bipolar, has_intensity=bool(_get_channel_scores(ev))))
 
@@ -1716,7 +1776,10 @@ def main() -> None:
         f"scanned {scan_state['start_sec']:g}–{scan_state['scanned_until']:g} s"
         if scan_state is not None else "all loaded expert annotations"
     )
-    render_event_distribution(cands, expert=cfg["source"] == SOURCE_EXPERT, coverage=coverage)
+    render_event_distribution(
+        cands, expert=cfg["source"] == SOURCE_EXPERT, coverage=coverage,
+        context=(str(info.path), mtime, cfg["source"], cfg["det_bipolar"], cfg["det_start_sec"]),
+    )
 
     n = len(cands)
     pinned = st.session_state.get("pinned_event")

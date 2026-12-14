@@ -8,6 +8,7 @@ import numpy as np
 from streamlit.testing.v1 import AppTest
 
 from ied_detector.data_loader import generate_synthetic_recording, write_parquet_recording
+from ied_detector.signal_utils import shaft_of
 
 
 APP = Path(__file__).resolve().parents[1] / "app" / "annotator_gui.py"
@@ -65,7 +66,7 @@ class AnnotatorSidebarTest(unittest.TestCase):
 
     def select_overview(self, prefix: str, selection: dict) -> None:
         app = self.app
-        elements = app.get("plotly_chart") if prefix == "confidence_chart:" else app.dataframe
+        elements = app.dataframe if prefix == "confidence_table:" else app.get("plotly_chart")
         widget = next(e for e in elements if e.key and e.key.startswith(prefix))
         states = app._tree.get_widget_states()
         state = states.widgets.add()
@@ -94,9 +95,14 @@ class AnnotatorSidebarTest(unittest.TestCase):
                 trace_plot = next(fig for fig in figures if "ticktext" in fig["layout"].get("yaxis", {}))
                 layout = trace_plot["layout"]
                 self.assertEqual(layout["yaxis"]["tickfont"]["size"], 16)
+                self.assertTrue(layout["yaxis"]["fixedrange"])
+                self.assertFalse(layout["xaxis"]["autorange"])
+                self.assertEqual(layout["dragmode"], "zoom")
                 self.assertEqual(layout["height"], max(300, 36 * len(layout["yaxis"]["ticktext"]) + 120))
                 window = layout["shapes"][0]
                 self.assertAlmostEqual(window["x1"] - window["x0"], 0.2)
+                self.assertAlmostEqual(layout["xaxis"]["range"][0], window["x0"] - 1.0)
+                self.assertAlmostEqual(layout["xaxis"]["range"][1], window["x1"] + 1.0)
 
     def test_display_sections_and_steppers(self) -> None:
         app = self.app
@@ -340,26 +346,45 @@ class AnnotatorSidebarTest(unittest.TestCase):
         def chart_counts() -> Counter:
             chart = next(c for c in app.get("plotly_chart") if c.key == "event_location_distribution")
             figure = json.loads(chart.proto.spec)
-            self.assertEqual(figure["layout"]["barmode"], "stack")
             self.assertEqual(figure["layout"]["xaxis"]["categoryarray"], ["P5", "P6"])
             return Counter({
-                channel[0]: count
-                for trace in figure["data"] for channel, count in zip(trace["customdata"], trace["y"])
+                electrode: count
+                for trace in figure["data"] for electrode, count in zip(trace["x"], trace["y"])
             })
 
         def expected_counts(column: str) -> Counter:
             return Counter(
-                channel for names in self.overview_table()[column] for channel in set(names.split(", ")) if channel
+                shaft_of(channel) for names in self.overview_table()[column]
+                for channel in set(names.split(", ")) if channel
             )
 
         before = chart_counts()
         self.assertEqual(before, expected_counts("Candidate channels"))
+        selection = {
+            "points": [{"curve_number": 0, "point_index": 0}], "point_indices": [0], "box": [], "lasso": [],
+        }
+        self.select_overview("event_location_distribution", selection)
+        self.assertEqual(app.session_state["distribution_electrode"], "P5")
+        detail = next(c for c in app.get("plotly_chart") if c.key == "event_location_contacts:P5")
+        figure = json.loads(detail.proto.spec)
+        self.assertEqual(figure["layout"]["xaxis"]["title"]["text"], "Contact / bipolar pair")
+        self.assertTrue(all(c[0].startswith("P5-") for c in figure["data"][0]["customdata"]))
+        self.assertEqual(sum(figure["data"][0]["y"]), before["P5"])
         scan_info = next(w.value for w in app.info if "Scanned **" in w.value)
         next(w for w in app.button if w.label == "⏩ +60s").click().run()
         self.assertFalse(app.exception)
         self.assertNotEqual(next(w.value for w in app.info if "Scanned **" in w.value), scan_info)
+        detail = next(c for c in app.get("plotly_chart") if c.key == "event_location_contacts:P5")
+        self.assertEqual(
+            sum(json.loads(detail.proto.spec)["data"][0]["y"]), expected_counts("Candidate channels")["P5"],
+        )
+        app.button(key="distribution_back").click().run()
+        self.assertFalse(app.exception)
         self.assertEqual(chart_counts(), expected_counts("Candidate channels"))
         self.assertGreater(sum(chart_counts().values()), sum(before.values()))
+        self.select_overview("event_location_distribution", selection)
+        self.assertEqual(app.session_state["distribution_electrode"], "P5")
+        app.button(key="distribution_back").click().run()
 
         app.radio(key="channel_display_mode").set_value("All selected channels").run()
         self.assertEqual(chart_counts(), expected_counts("Candidate channels"))
@@ -370,6 +395,7 @@ class AnnotatorSidebarTest(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertEqual(chart_counts(), expected_counts("Candidate channels"))
 
+        self.select_overview("event_location_distribution", selection)
         root = Path(self.tmp.name)
         (root / "dataset_description.json").write_text("{}")
         (root / "derivatives").mkdir()
@@ -379,13 +405,14 @@ class AnnotatorSidebarTest(unittest.TestCase):
         app.selectbox(key="recording_sel").select_index(0).run()
         app.sidebar.radio[0].set_value("Expert annotations (BIDS events)").run()
         self.assertFalse(app.exception)
+        self.assertIsNone(app.session_state["distribution_electrode"])
         chart = next(c for c in app.get("plotly_chart") if c.key == "event_location_distribution")
         figure = json.loads(chart.proto.spec)
         self.assertEqual(figure["layout"]["xaxis"]["categoryarray"], ["A"])
         self.assertTrue(any("all loaded expert annotations" in c.value for c in app.caption))
         self.assertEqual(
-            Counter({channel[0]: count for trace in figure["data"]
-                     for channel, count in zip(trace["customdata"], trace["y"])}),
+            Counter({electrode: count for trace in figure["data"]
+                     for electrode, count in zip(trace["x"], trace["y"])}),
             expected_counts("Expert channels"),
         )
 
