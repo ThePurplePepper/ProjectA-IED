@@ -811,11 +811,11 @@ def sidebar_data_and_patient() -> dict:
     with sb.expander("📈 Display", expanded=False):
         win = float(
             st.number_input(
-                "Highlighted window (s)", 0.05, 10.0, 0.3, step=0.05,
+                "Highlighted window (s)", 0.05, 10.0, 0.2, step=0.05,
                 help="Duration of the highlighted candidate interval, centered on its detection or expert mark.",
             )
         )
-        pad = st.slider("Context padding ± (s)", 0.5, 10.0, 2.0, 0.5)
+        pad = st.slider("Context padding ± (s)", 0.5, 10.0, 1.0, 0.5)
         montage = st.radio(
             "Montage",
             ["Monopolar", "Bipolar"],
@@ -834,8 +834,8 @@ def sidebar_data_and_patient() -> dict:
             disabled=not (use_bp or use_notch),
             help="Draw the unfiltered signal in grey behind each filtered trace to see what the filters change.",
         )
-        gain = st.slider("Gain", 0.1, 10.0, 1.0, 0.1, help="Amplitude multiplier of every trace.")
-        row_px = st.slider("Row height (px)", 12, 80, 28, 2, help="Vertical space per channel; changes the plot height.")
+        gain = st.slider("Gain", 0.1, 10.0, 2.0, 0.1, help="Amplitude multiplier of every trace.")
+        row_px = st.slider("Row height (px)", 12, 80, 36, 2, help="Vertical space per channel; changes the plot height.")
 
     return dict(
         info=info,
@@ -1082,6 +1082,7 @@ def build_figure(times, data, raw, names, event: pd.Series, cfg: dict) -> go.Fig
         yaxis=dict(
             tickvals=offsets,
             ticktext=tick_labels,
+            tickfont=dict(size=16),
             # Explicit y-range keeps topmost/bottommost channel labels visible (and traces stationary)
             # when toggled off via clicking the left y-axis.
             range=[float(offsets[-1] - 0.85 * offset_step), float(offsets[0] + 0.85 * offset_step)]

@@ -76,6 +76,27 @@ class AnnotatorSidebarTest(unittest.TestCase):
     def overview_table(self):
         return next(e for e in self.app.dataframe if e.key and e.key.startswith("confidence_table:")).value
 
+    def test_trace_display_defaults(self) -> None:
+        app = self.app
+        self.assertEqual(next(w for w in app.sidebar.number_input if w.label == "Highlighted window (s)").value, 0.2)
+        for label, expected in (("Context padding ± (s)", 1.0), ("Gain", 2.0), ("Row height (px)", 36)):
+            self.assertEqual(next(w for w in app.sidebar.slider if w.label == label).value, expected)
+
+        app.slider(key="det_thr_slider").set_value(0.35).run()
+        for source in ("Suspected IEDs (Multi-Sign Detector)", "Expert annotations (BIDS events)"):
+            with self.subTest(source=source):
+                app.sidebar.radio[0].set_value(source).run()
+                self.assertFalse(app.exception)
+                duration = next(metric for metric in app.metric if metric.label == "Duration (s)")
+                self.assertEqual(duration.value, "0.200")
+                figures = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+                trace_plot = next(fig for fig in figures if "ticktext" in fig["layout"].get("yaxis", {}))
+                layout = trace_plot["layout"]
+                self.assertEqual(layout["yaxis"]["tickfont"]["size"], 16)
+                self.assertEqual(layout["height"], max(300, 36 * len(layout["yaxis"]["ticktext"]) + 120))
+                window = layout["shapes"][0]
+                self.assertAlmostEqual(window["x1"] - window["x0"], 0.2)
+
     def test_recording_source_and_display_controls(self) -> None:
         app = self.app
         self.assertNotIn("Layout", [w.label for w in app.sidebar.selectbox])
