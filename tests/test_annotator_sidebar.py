@@ -1,12 +1,13 @@
 import json
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 from streamlit.testing.v1 import AppTest
 
-from ied_detector.data_loader import write_parquet_recording
+from ied_detector.data_loader import generate_synthetic_recording, write_parquet_recording
 
 
 APP = Path(__file__).resolve().parents[1] / "app" / "annotator_gui.py"
@@ -323,6 +324,70 @@ class AnnotatorSidebarTest(unittest.TestCase):
         app.slider(key="det_thr_slider").set_value(0.95).run()
         self.assertFalse(app.exception)
         self.assertTrue(any("Detector Confidence Overview — 0 loaded events" in e.label for e in app.expander))
+        self.assertTrue(any("No event locations available" in e.value for e in app.info))
+        self.assertFalse(any(chart.key == "event_location_distribution" for chart in app.get("plotly_chart")))
+
+    def test_event_distribution_tracks_scan_filters_and_recording(self) -> None:
+        app = self.app
+        generate_synthetic_recording(
+            Path(self.tmp.name) / "long.parquet", duration_sec=180, sfreq=256,
+            shafts={"P5-": 4, "P6-": 4}, n_spikes=90,
+        )
+        app.slider(key="det_thr_slider").set_value(0.35).run()
+        app.selectbox(key="recording_sel").select_index(1).run()
+        self.assertFalse(app.exception)
+
+        def chart_counts() -> Counter:
+            chart = next(c for c in app.get("plotly_chart") if c.key == "event_location_distribution")
+            figure = json.loads(chart.proto.spec)
+            self.assertEqual(figure["layout"]["barmode"], "stack")
+            self.assertEqual(figure["layout"]["xaxis"]["categoryarray"], ["P5", "P6"])
+            return Counter({
+                channel[0]: count
+                for trace in figure["data"] for channel, count in zip(trace["customdata"], trace["y"])
+            })
+
+        def expected_counts(column: str) -> Counter:
+            return Counter(
+                channel for names in self.overview_table()[column] for channel in set(names.split(", ")) if channel
+            )
+
+        before = chart_counts()
+        self.assertEqual(before, expected_counts("Candidate channels"))
+        scan_info = next(w.value for w in app.info if "Scanned **" in w.value)
+        next(w for w in app.button if w.label == "⏩ +60s").click().run()
+        self.assertFalse(app.exception)
+        self.assertNotEqual(next(w.value for w in app.info if "Scanned **" in w.value), scan_info)
+        self.assertEqual(chart_counts(), expected_counts("Candidate channels"))
+        self.assertGreater(sum(chart_counts().values()), sum(before.values()))
+
+        app.radio(key="channel_display_mode").set_value("All selected channels").run()
+        self.assertEqual(chart_counts(), expected_counts("Candidate channels"))
+        next(w for w in app.sidebar.multiselect if w.label == "Probes / shafts").set_value(["P5"]).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(chart_counts(), expected_counts("Candidate channels"))
+        app.slider(key="det_thr_slider").set_value(0.55).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(chart_counts(), expected_counts("Candidate channels"))
+
+        root = Path(self.tmp.name)
+        (root / "dataset_description.json").write_text("{}")
+        (root / "derivatives").mkdir()
+        (root / "derivatives" / "bids_events_interpretation.tsv").write_text(
+            "time_in_sec\tchans\n1.0\tA1 A2\n2.0\tA1\n3.0\tA2\n"
+        )
+        app.selectbox(key="recording_sel").select_index(0).run()
+        app.sidebar.radio[0].set_value("Expert annotations (BIDS events)").run()
+        self.assertFalse(app.exception)
+        chart = next(c for c in app.get("plotly_chart") if c.key == "event_location_distribution")
+        figure = json.loads(chart.proto.spec)
+        self.assertEqual(figure["layout"]["xaxis"]["categoryarray"], ["A"])
+        self.assertTrue(any("all loaded expert annotations" in c.value for c in app.caption))
+        self.assertEqual(
+            Counter({channel[0]: count for trace in figure["data"]
+                     for channel, count in zip(trace["customdata"], trace["y"])}),
+            expected_counts("Expert channels"),
+        )
 
 
 if __name__ == "__main__":

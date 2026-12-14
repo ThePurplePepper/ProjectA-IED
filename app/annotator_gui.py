@@ -6,6 +6,7 @@ Run with:  uv run streamlit run app/annotator_gui.py
 from __future__ import annotations
 
 import getpass
+import re
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +14,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
+from plotly.colors import qualitative
 from brain_view import TEMPLATE_NOTE, brain_figure, cortex_traces, electrode_traces, subcortical_traces
 
 from ied_detector.annotation_store import LABELS, AnnotationStore
@@ -34,6 +36,7 @@ from ied_detector.detector import (
     score_events,
 )
 from ied_detector.displayer import BidsEventsDisplayer
+from ied_detector.event_distribution import event_location_counts
 from ied_detector.signal_utils import (
     bandpass,
     bipolar_pairs,
@@ -721,6 +724,66 @@ def render_sticky_bar(info: RecordingInfo, ev: pd.Series, pos_text: str, current
         """,
         unsafe_allow_html=True,
     )
+
+
+def render_event_distribution(cands: pd.DataFrame, *, expert: bool, coverage: str) -> None:
+    with st.expander("📊 Event location distribution", expanded=False):
+        source = "expert events" if expert else "proposed events"
+        st.caption(
+            f"{len(cands)} {source} · {coverage}. "
+            "Counts include all loaded events for the current candidate settings, not just reviewed events "
+            "or visible traces. Each event counts once per associated channel; multi-channel events contribute "
+            "to multiple segments. Bipolar labels denote pairs, not individual-contact localization."
+        )
+        missing = sum(not any(str(ch).strip() for ch in channels) for channels in cands["channels"])
+        if missing:
+            st.caption(f"{missing} events have no channel information and are not represented in the bars.")
+        counts = event_location_counts(cands)
+        if counts.empty:
+            st.info("No event locations available for the current candidate settings.")
+            return
+
+        def natural_key(label: str) -> tuple:
+            return tuple(int(part) if part.isdigit() else part for part in re.split(r"(\d+)", label))
+
+        electrodes = sorted(counts["electrode"].unique(), key=natural_key)
+        contacts = sorted(counts["contact"].unique(), key=natural_key)
+        fig = go.Figure()
+        for contact in contacts:
+            segment = counts[counts["contact"] == contact]
+            numbers = re.findall(r"\d+", contact)
+            color_index = int(numbers[0]) - 1 if numbers else 0
+            fig.add_bar(
+                x=segment["electrode"].tolist(),
+                y=segment["events"].tolist(),
+                name=contact,
+                text=segment["channel"].tolist(),
+                textposition="inside",
+                textangle=0,
+                insidetextanchor="middle",
+                customdata=segment[["channel"]].values.tolist(),
+                marker=dict(color=qualitative.Safe[color_index % len(qualitative.Safe)], line=dict(color="white", width=1)),
+                hovertemplate="Electrode: %{x}<br>Channel: %{customdata[0]}<br>Events: %{y}<extra></extra>",
+            )
+        fig.update_layout(
+            barmode="stack",
+            height=380,
+            margin=dict(l=10, r=10, t=15, b=55),
+            showlegend=False,
+            uniformtext=dict(minsize=10, mode="hide"),
+            xaxis=dict(title="Electrode", type="category", categoryorder="array", categoryarray=electrodes),
+            yaxis=dict(title="Event–channel associations", rangemode="tozero", tickformat=",d"),
+        )
+        st.plotly_chart(fig, width="stretch", config={"displaylogo": False}, key="event_location_distribution")
+        st.caption("Small segments hide their labels to avoid overlap; hover for channel names and exact counts.")
+        with st.expander("Exact location counts", expanded=False):
+            st.dataframe(
+                counts[["electrode", "channel", "events"]].rename(
+                    columns={"electrode": "Electrode", "channel": "Channel", "events": "Events"}
+                ),
+                hide_index=True,
+                width="stretch",
+            )
 
 
 # --------------------------------------------------------------------------- sidebar + top patient selector
@@ -1648,6 +1711,12 @@ def main() -> None:
         if sc[3].button("🔍 Scan full", disabled=not can_scan_more, width="stretch"):
             st.session_state.scan_action = "full"
             st.rerun()
+
+    coverage = (
+        f"scanned {scan_state['start_sec']:g}–{scan_state['scanned_until']:g} s"
+        if scan_state is not None else "all loaded expert annotations"
+    )
+    render_event_distribution(cands, expert=cfg["source"] == SOURCE_EXPERT, coverage=coverage)
 
     n = len(cands)
     pinned = st.session_state.get("pinned_event")
