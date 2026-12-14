@@ -1,12 +1,14 @@
 import json
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 from streamlit.testing.v1 import AppTest
 
-from ied_detector.data_loader import write_parquet_recording
+from ied_detector.data_loader import generate_synthetic_recording, write_parquet_recording
+from ied_detector.signal_utils import shaft_of
 
 
 APP = Path(__file__).resolve().parents[1] / "app" / "annotator_gui.py"
@@ -64,7 +66,7 @@ class AnnotatorSidebarTest(unittest.TestCase):
 
     def select_overview(self, prefix: str, selection: dict) -> None:
         app = self.app
-        elements = app.get("plotly_chart") if prefix == "confidence_chart:" else app.dataframe
+        elements = app.dataframe if prefix == "confidence_table:" else app.get("plotly_chart")
         widget = next(e for e in elements if e.key and e.key.startswith(prefix))
         states = app._tree.get_widget_states()
         state = states.widgets.add()
@@ -76,8 +78,102 @@ class AnnotatorSidebarTest(unittest.TestCase):
     def overview_table(self):
         return next(e for e in self.app.dataframe if e.key and e.key.startswith("confidence_table:")).value
 
+    def test_trace_display_defaults(self) -> None:
+        app = self.app
+        self.assertEqual(next(w for w in app.sidebar.number_input if w.label == "Highlighted window (s)").value, 0.2)
+        for label, expected in (("Context padding ± (s)", 1.0), ("Gain", 2.0), ("Row height (px)", 36)):
+            self.assertEqual(next(w for w in app.sidebar.number_input if w.label == label).value, expected)
+
+        app.slider(key="det_thr_slider").set_value(0.35).run()
+        for source in ("Suspected IEDs (Multi-Sign Detector)", "Expert annotations (BIDS events)"):
+            with self.subTest(source=source):
+                app.sidebar.radio[0].set_value(source).run()
+                self.assertFalse(app.exception)
+                duration = next(metric for metric in app.metric if metric.label == "Duration (s)")
+                self.assertEqual(duration.value, "0.200")
+                figures = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+                trace_plot = next(fig for fig in figures if "ticktext" in fig["layout"].get("yaxis", {}))
+                layout = trace_plot["layout"]
+                self.assertEqual(layout["yaxis"]["tickfont"]["size"], 16)
+                self.assertTrue(layout["yaxis"]["fixedrange"])
+                self.assertFalse(layout["xaxis"]["autorange"])
+                self.assertEqual(layout["dragmode"], "zoom")
+                self.assertEqual(layout["height"], max(300, 36 * len(layout["yaxis"]["ticktext"]) + 120))
+                window = layout["shapes"][0]
+                self.assertAlmostEqual(window["x1"] - window["x0"], 0.2)
+                self.assertAlmostEqual(layout["xaxis"]["range"][0], window["x0"] - 1.0)
+                self.assertAlmostEqual(layout["xaxis"]["range"][1], window["x1"] + 1.0)
+
+    def test_display_sections_and_steppers(self) -> None:
+        app = self.app
+        display = next(e for e in app.sidebar.expander if e.label == "📈 Display")
+        filters = next(e for e in app.sidebar.expander if e.label == "🎛️ Filters")
+        self.assertEqual(
+            [w.label for w in display.number_input],
+            ["Highlighted window (s)", "Context padding ± (s)", "Gain", "Row height (px)"],
+        )
+        self.assertFalse(display.slider)
+        self.assertFalse(display.toggle)
+        self.assertEqual([w.label for w in filters.slider], ["Bandpass (Hz)"])
+        self.assertFalse(filters.radio)
+        for key, initial, step in (
+            ("display_window", 0.2, 0.05), ("display_padding", 1.0, 0.5),
+            ("display_gain", 2.0, 0.1), ("display_row_height", 36, 2),
+        ):
+            with self.subTest(key=key):
+                app.number_input(key=key).increment().run()
+                self.assertFalse(app.exception)
+                self.assertAlmostEqual(app.number_input(key=key).value, initial + step)
+                app.number_input(key=key).decrement().run()
+                self.assertFalse(app.exception)
+                self.assertAlmostEqual(app.number_input(key=key).value, initial)
+
+    def test_filters_hide_and_restore_settings(self) -> None:
+        app = self.app
+        app.sidebar.radio[0].set_value("Expert annotations (BIDS events)").run()
+        self.assertTrue(app.toggle(key="filter_bipolar").value)
+        self.assertEqual(next(w for w in app.sidebar.radio if w.label == "Detector montage (for scoring)").value, "Bipolar")
+        self.assertFalse(app.toggle(key="filter_60_hz").value)
+        app.slider(key="filter_bandpass_range").set_range(2.0, 80.0).run()
+        app.toggle(key="filter_60_hz").set_value(True).run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any("Line frequency: 60 Hz" in c.value for c in app.sidebar.caption))
+        overlay = next(w for w in app.sidebar.toggle if w.label == "Overlay unfiltered traces")
+        overlay.set_value(True).run()
+        app.toggle(key="filter_bandpass").set_value(False).run()
+        app.toggle(key="filter_notch").set_value(False).run()
+        self.assertFalse(app.exception)
+        self.assertNotIn("Bandpass (Hz)", [w.label for w in app.sidebar.slider])
+        self.assertNotIn("60 Hz line frequency", [w.label for w in app.sidebar.toggle])
+        self.assertTrue(next(w for w in app.sidebar.toggle if w.label == "Overlay unfiltered traces").disabled)
+        figures = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+        trace_plot = next(fig for fig in figures if "ticktext" in fig["layout"].get("yaxis", {}))
+        self.assertEqual(len(trace_plot["data"]), len(trace_plot["layout"]["yaxis"]["ticktext"]))
+
+        app.toggle(key="filter_bandpass").set_value(True).run()
+        app.toggle(key="filter_notch").set_value(True).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(tuple(app.slider(key="filter_bandpass_range").value), (2.0, 80.0))
+        self.assertTrue(app.toggle(key="filter_60_hz").value)
+        self.assertFalse(next(w for w in app.sidebar.toggle if w.label == "Overlay unfiltered traces").disabled)
+        figures = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+        trace_plot = next(fig for fig in figures if "ticktext" in fig["layout"].get("yaxis", {}))
+        self.assertEqual(len(trace_plot["data"]), 2 * len(trace_plot["layout"]["yaxis"]["ticktext"]))
+
+        app.toggle(key="filter_bipolar").set_value(False).run()
+        self.assertFalse(app.exception)
+        figures = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+        trace_plot = next(fig for fig in figures if "ticktext" in fig["layout"].get("yaxis", {}))
+        self.assertEqual({trace["name"] for trace in trace_plot["data"]}, {"A1", "A2"})
+        app.toggle(key="filter_bipolar").set_value(True).run()
+        self.assertFalse(app.exception)
+        figures = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+        trace_plot = next(fig for fig in figures if "ticktext" in fig["layout"].get("yaxis", {}))
+        self.assertTrue(all(trace["name"] == "A1-A2" for trace in trace_plot["data"]))
+
     def test_recording_source_and_display_controls(self) -> None:
         app = self.app
+        self.assertEqual(next(w for w in app.sidebar.radio if w.label == "Detector montage").value, "Bipolar")
         self.assertNotIn("Layout", [w.label for w in app.sidebar.selectbox])
         self.assertNotIn("Fallback sfreq (Hz, 0 = none)", [w.label for w in app.sidebar.number_input])
         self.assertNotIn("Min co-active channels", [w.label for w in app.sidebar.slider])
@@ -91,6 +187,7 @@ class AnnotatorSidebarTest(unittest.TestCase):
         self.assertEqual(duration.value, "0.600")
 
         app.selectbox(key="recording_sel").select_index(1).run()
+        app.slider(key="det_thr_slider").set_value(0.35).run()
         self.assertFalse(app.exception)
         self.assertFalse(app.error)
         self.assertNotIn("Layout", [w.label for w in app.sidebar.selectbox])
@@ -110,6 +207,18 @@ class AnnotatorSidebarTest(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertFalse(app.error)
         self.assertNotIn("Layout", [w.label for w in app.sidebar.selectbox])
+
+    def test_stored_bipolar_display_excludes_cross_electrode_pairs(self) -> None:
+        names = ["P5-11-P5-12", "P5-12 - P6-1", "P6-1-P6-2"]
+        data = np.random.default_rng(42).normal(size=(3, 256 * 4))
+        write_parquet_recording(Path(self.tmp.name) / "cross.parquet", data, names, 256)
+        self.app.run()
+        self.app.selectbox(key="recording_sel").select_index(1).run()
+        self.app.slider(key="det_thr_slider").set_value(0.35).run()
+        self.assertFalse(self.app.exception)
+        self.assertTrue(any("Excluded cross-electrode bipolar channels" in w.value for w in self.app.warning))
+        channels = next(w for w in self.app.sidebar.multiselect if w.label == "Channels")
+        self.assertEqual(set(channels.options), {"P5-11-P5-12", "P6-1-P6-2"})
 
     def test_channel_display_mode_defaults_and_switches_without_scan(self) -> None:
         app = self.app
@@ -221,6 +330,91 @@ class AnnotatorSidebarTest(unittest.TestCase):
         app.slider(key="det_thr_slider").set_value(0.95).run()
         self.assertFalse(app.exception)
         self.assertTrue(any("Detector Confidence Overview — 0 loaded events" in e.label for e in app.expander))
+        self.assertTrue(any("No event locations available" in e.value for e in app.info))
+        self.assertFalse(any(chart.key == "event_location_distribution" for chart in app.get("plotly_chart")))
+
+    def test_event_distribution_tracks_scan_filters_and_recording(self) -> None:
+        app = self.app
+        generate_synthetic_recording(
+            Path(self.tmp.name) / "long.parquet", duration_sec=180, sfreq=256,
+            shafts={"P5-": 4, "P6-": 4}, n_spikes=90,
+        )
+        app.slider(key="det_thr_slider").set_value(0.35).run()
+        app.selectbox(key="recording_sel").select_index(1).run()
+        self.assertFalse(app.exception)
+
+        def chart_counts() -> Counter:
+            chart = next(c for c in app.get("plotly_chart") if c.key == "event_location_distribution")
+            figure = json.loads(chart.proto.spec)
+            self.assertEqual(figure["layout"]["xaxis"]["categoryarray"], ["P5", "P6"])
+            return Counter({
+                electrode: count
+                for trace in figure["data"] for electrode, count in zip(trace["x"], trace["y"])
+            })
+
+        def expected_counts(column: str) -> Counter:
+            return Counter(
+                shaft_of(channel) for names in self.overview_table()[column]
+                for channel in set(names.split(", ")) if channel
+            )
+
+        before = chart_counts()
+        self.assertEqual(before, expected_counts("Candidate channels"))
+        selection = {
+            "points": [{"curve_number": 0, "point_index": 0}], "point_indices": [0], "box": [], "lasso": [],
+        }
+        self.select_overview("event_location_distribution", selection)
+        self.assertEqual(app.session_state["distribution_electrode"], "P5")
+        detail = next(c for c in app.get("plotly_chart") if c.key == "event_location_contacts:P5")
+        figure = json.loads(detail.proto.spec)
+        self.assertEqual(figure["layout"]["xaxis"]["title"]["text"], "Contact / bipolar pair")
+        self.assertTrue(all(c[0].startswith("P5-") for c in figure["data"][0]["customdata"]))
+        self.assertEqual(sum(figure["data"][0]["y"]), before["P5"])
+        scan_info = next(w.value for w in app.info if "Scanned **" in w.value)
+        next(w for w in app.button if w.label == "⏩ +60s").click().run()
+        self.assertFalse(app.exception)
+        self.assertNotEqual(next(w.value for w in app.info if "Scanned **" in w.value), scan_info)
+        detail = next(c for c in app.get("plotly_chart") if c.key == "event_location_contacts:P5")
+        self.assertEqual(
+            sum(json.loads(detail.proto.spec)["data"][0]["y"]), expected_counts("Candidate channels")["P5"],
+        )
+        app.button(key="distribution_back").click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(chart_counts(), expected_counts("Candidate channels"))
+        self.assertGreater(sum(chart_counts().values()), sum(before.values()))
+        self.select_overview("event_location_distribution", selection)
+        self.assertEqual(app.session_state["distribution_electrode"], "P5")
+        app.button(key="distribution_back").click().run()
+
+        app.radio(key="channel_display_mode").set_value("All selected channels").run()
+        self.assertEqual(chart_counts(), expected_counts("Candidate channels"))
+        next(w for w in app.sidebar.multiselect if w.label == "Probes / shafts").set_value(["P5"]).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(chart_counts(), expected_counts("Candidate channels"))
+        app.slider(key="det_thr_slider").set_value(0.55).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(chart_counts(), expected_counts("Candidate channels"))
+
+        self.select_overview("event_location_distribution", selection)
+        root = Path(self.tmp.name)
+        (root / "dataset_description.json").write_text("{}")
+        (root / "derivatives").mkdir()
+        (root / "derivatives" / "bids_events_interpretation.tsv").write_text(
+            "time_in_sec\tchans\n1.0\tA1 A2\n2.0\tA1\n3.0\tA2\n"
+        )
+        app.selectbox(key="recording_sel").select_index(0).run()
+        app.sidebar.radio[0].set_value("Expert annotations (BIDS events)").run()
+        self.assertFalse(app.exception)
+        self.assertIsNone(app.session_state["distribution_electrode"])
+        chart = next(c for c in app.get("plotly_chart") if c.key == "event_location_distribution")
+        figure = json.loads(chart.proto.spec)
+        self.assertEqual(figure["layout"]["xaxis"]["categoryarray"], ["A"])
+        self.assertTrue(any("all loaded expert annotations" in c.value for c in app.caption))
+        self.assertEqual(
+            Counter({electrode: count for trace in figure["data"]
+                     for electrode, count in zip(trace["x"], trace["y"])}),
+            expected_counts("Expert channels"),
+        )
 
 
 if __name__ == "__main__":

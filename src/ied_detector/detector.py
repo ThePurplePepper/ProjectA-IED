@@ -25,7 +25,9 @@ import pandas as pd
 from scipy import fft, ndimage, signal, stats
 
 from ied_detector.data_loader import Recording
-from ied_detector.signal_utils import bandpass, bipolar_parts, is_bipolar_name, notch, shaft_of, split_contact, to_bipolar
+from ied_detector.signal_utils import (
+    bandpass, bipolar_parts, is_bipolar_name, is_within_shaft_bipolar, notch, shaft_of, split_contact, to_bipolar,
+)
 from ied_detector.spatial import channel_positions, load_electrodes
 
 SIGN_NAMES: tuple[str, ...] = ("wavelet", "tkeo", "amp_slope", "broadband", "transient")
@@ -205,7 +207,7 @@ def _preprocess_chunk(
         x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
 
     names = list(ch_names)
-    file_bip_idx = [i for i, c in enumerate(names) if is_bipolar_name(c)]
+    file_bip_idx = [i for i, c in enumerate(names) if is_within_shaft_bipolar(c)]
     mono_idx = [i for i, c in enumerate(names) if not is_bipolar_name(c)]
 
     if cfg.bipolar:

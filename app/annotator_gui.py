@@ -6,6 +6,7 @@ Run with:  uv run streamlit run app/annotator_gui.py
 from __future__ import annotations
 
 import getpass
+import re
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +14,9 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
+from plotly.colors import qualitative
 from brain_view import TEMPLATE_NOTE, brain_figure, cortex_traces, electrode_traces, subcortical_traces
+from trace_zoom import trace_zoom_bridge
 
 from ied_detector.annotation_store import LABELS, AnnotationStore
 from ied_detector.data_loader import (
@@ -34,12 +37,14 @@ from ied_detector.detector import (
     score_events,
 )
 from ied_detector.displayer import BidsEventsDisplayer
+from ied_detector.event_distribution import event_location_counts
 from ied_detector.signal_utils import (
     bandpass,
     bipolar_pairs,
     bipolar_parts,
     group_by_shaft,
     is_bipolar_name,
+    is_within_shaft_bipolar,
     notch,
     robust_scale,
     select_event_neighborhood,
@@ -177,6 +182,47 @@ st.markdown(
         border-radius: 999px;
         padding: 2px 8px;
         color: #334155;
+    }
+    .st-key-display_controls [data-testid="stNumberInputContainer"] {
+        border: none;
+        border-radius: 0;
+        background: transparent;
+        box-shadow: none;
+        padding: 0;
+        height: 72px;
+        width: 184px;
+        gap: 12px;
+        align-items: center;
+        overflow: visible;
+    }
+    .st-key-display_controls [data-testid="stNumberInputField"] {
+        order: 1;
+        flex: 0 0 72px;
+        width: 72px;
+        height: 72px;
+        padding: 0;
+        text-align: center;
+        border: 1px solid rgba(128, 128, 128, 0.4);
+        border-radius: 50%;
+        background: rgba(128, 128, 128, 0.1);
+        font-size: 1rem;
+        font-weight: 600;
+    }
+    .st-key-display_controls [data-testid="stNumberInputContainer"] > div:has(> button) {
+        display: contents;
+    }
+    .st-key-display_controls [data-testid="stNumberInputContainer"] button {
+        flex: 0 0 40px;
+        width: 40px;
+        height: 40px;
+        border: 1px solid rgba(128, 128, 128, 0.4);
+        border-radius: 50%;
+    }
+    .st-key-display_controls [data-testid="stNumberInputStepDown"] { order: 0; }
+    .st-key-display_controls [data-testid="stNumberInputStepUp"] { order: 2; }
+    .st-key-display_controls [data-testid="stNumberInputField"]:focus-visible {
+        outline: 2px solid currentColor;
+        outline-offset: 2px;
     }
     </style>
     """,
@@ -681,6 +727,105 @@ def render_sticky_bar(info: RecordingInfo, ev: pd.Series, pos_text: str, current
     )
 
 
+def _select_distribution_electrode(electrodes: tuple[str, ...]) -> None:
+    points = st.session_state.event_location_distribution.selection.points
+    if points:
+        index = points[0].get("point_index")
+        if isinstance(index, int) and 0 <= index < len(electrodes):
+            st.session_state.distribution_electrode = electrodes[index]
+
+
+def _reset_distribution_electrode() -> None:
+    st.session_state.distribution_electrode = None
+
+
+def render_event_distribution(cands: pd.DataFrame, *, expert: bool, coverage: str, context: tuple) -> None:
+    if st.session_state.get("distribution_context") != context:
+        st.session_state.distribution_context = context
+        _reset_distribution_electrode()
+    with st.expander("📊 Event location distribution", expanded=False):
+        source = "expert events" if expert else "proposed events"
+        st.caption(
+            f"{len(cands)} {source} · {coverage}. "
+            "Counts include all loaded events for the current candidate settings, not just reviewed events "
+            "or visible traces. Each event counts once per associated channel; multi-channel events contribute "
+            "to multiple counts. Bipolar labels denote pairs, not individual-contact localization."
+        )
+        counts = event_location_counts(cands)
+        electrode = st.session_state.get("distribution_electrode")
+        if electrode is not None and electrode not in counts["electrode"].values:
+            _reset_distribution_electrode()
+            electrode = None
+        missing = sum(not any(str(ch).strip() for ch in channels) for channels in cands["channels"])
+        if missing:
+            st.caption(f"{missing} events have no channel information and are not represented in the bars.")
+        if counts.empty:
+            st.info("No event locations available for the current candidate settings.")
+            return
+
+        def natural_key(label: str) -> tuple:
+            return tuple(int(part) if part.isdigit() else part for part in re.split(r"(\d+)", label))
+
+        electrodes = sorted(counts["electrode"].unique(), key=natural_key)
+        fig = go.Figure()
+        if electrode is None:
+            totals = counts.groupby("electrode")["events"].sum().reindex(electrodes)
+            fig.add_bar(
+                x=electrodes,
+                y=totals.tolist(),
+                text=totals.tolist(),
+                textposition="outside",
+                marker_color=TRACE_COLOR,
+                hovertemplate="Electrode: %{x}<br>Event–channel associations: %{y}<br>Click to view contacts<extra></extra>",
+            )
+            st.caption("Click an electrode bar to explore its contacts or bipolar pairs.")
+            axis_title, categories = "Electrode", electrodes
+        else:
+            st.button("← All electrodes", key="distribution_back", on_click=_reset_distribution_electrode)
+            st.markdown(f"**Electrode {electrode} — contacts / bipolar pairs**")
+            counts = counts[counts["electrode"] == electrode].copy()
+            counts = counts.iloc[sorted(range(len(counts)), key=lambda i: natural_key(counts.iloc[i]["contact"]))]
+            colors = []
+            for contact in counts["contact"]:
+                numbers = re.findall(r"\d+", contact)
+                color_index = int(numbers[0]) - 1 if numbers else 0
+                colors.append(qualitative.Safe[color_index % len(qualitative.Safe)])
+            fig.add_bar(
+                x=counts["contact"].tolist(),
+                y=counts["events"].tolist(),
+                text=counts["events"].tolist(),
+                textposition="outside",
+                customdata=counts[["channel"]].values.tolist(),
+                marker_color=colors,
+                hovertemplate="Channel: %{customdata[0]}<br>Events: %{y}<extra></extra>",
+            )
+            axis_title, categories = "Contact / bipolar pair", counts["contact"].tolist()
+        fig.update_layout(
+            height=380,
+            margin=dict(l=10, r=10, t=15, b=55),
+            showlegend=False,
+            xaxis=dict(title=axis_title, type="category", categoryorder="array", categoryarray=categories),
+            yaxis=dict(title="Event–channel associations", rangemode="tozero", tickformat=",d"),
+        )
+        if electrode is None:
+            st.plotly_chart(
+                fig, width="stretch", config={"displaylogo": False}, key="event_location_distribution",
+                on_select=lambda: _select_distribution_electrode(tuple(electrodes)), selection_mode="points",
+            )
+        else:
+            st.plotly_chart(
+                fig, width="stretch", config={"displaylogo": False}, key=f"event_location_contacts:{electrode}",
+            )
+        with st.expander("Exact location counts", expanded=False):
+            st.dataframe(
+                counts[["electrode", "channel", "events"]].rename(
+                    columns={"electrode": "Electrode", "channel": "Channel", "events": "Events"}
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+
+
 # --------------------------------------------------------------------------- sidebar + top patient selector
 def sidebar_data_and_patient() -> dict:
     """Foldable Data section in sidebar + Patient / Recording picker at the top of the main page."""
@@ -720,7 +865,7 @@ def sidebar_data_and_patient() -> dict:
 
         det_thr = 0.40
         det_use_mc = True
-        det_bipolar = False
+        det_bipolar = True
         det_signs = list(SIGN_NAMES)
         det_start_sec = 0.0
         det_step_sec = 60.0
@@ -753,6 +898,7 @@ def sidebar_data_and_patient() -> dict:
             det_montage = st.radio(
                 "Detector montage",
                 ["Monopolar", "Bipolar"],
+                index=1,
                 horizontal=True,
                 help="Papers 1 & 2 use monopolar; switch to Bipolar if common-mode noise is heavy.",
             )
@@ -796,6 +942,7 @@ def sidebar_data_and_patient() -> dict:
             det_montage = st.radio(
                 "Detector montage (for scoring)",
                 ["Monopolar", "Bipolar"],
+                index=1,
                 horizontal=True,
                 key="expert_det_montage",
             )
@@ -809,33 +956,53 @@ def sidebar_data_and_patient() -> dict:
             det_signs = [s for s in SIGN_NAMES if st.session_state.get(f"sign_cb_{s}", True)]
 
     with sb.expander("📈 Display", expanded=False):
-        win = float(
-            st.number_input(
-                "Highlighted window (s)", 0.05, 10.0, 0.3, step=0.05,
+        with st.container(key="display_controls"):
+            win = st.number_input(
+                "Highlighted window (s)", 0.05, 10.0, 0.2, step=0.05,
+                key="display_window",
                 help="Duration of the highlighted candidate interval, centered on its detection or expert mark.",
             )
-        )
-        pad = st.slider("Context padding ± (s)", 0.5, 10.0, 2.0, 0.5)
-        montage = st.radio(
-            "Montage",
-            ["Monopolar", "Bipolar"],
-            horizontal=True,
+            pad = st.number_input(
+                "Context padding ± (s)", 0.5, 10.0, 1.0, step=0.5, format="%.2f", key="display_padding",
+            )
+            gain = st.number_input(
+                "Gain", 0.1, 10.0, 2.0, step=0.1, format="%.1f", key="display_gain",
+                help="Amplitude multiplier of every trace.",
+            )
+            row_px = st.number_input(
+                "Row height (px)", 12, 80, 36, step=2, key="display_row_height",
+                help="Vertical space per channel; changes the plot height.",
+            )
+
+    with sb.expander("🎛️ Filters", expanded=False):
+        bipolar = st.toggle(
+            "Bipolar montage", value=True, key="filter_bipolar",
             help="Monopolar: single contacts as recorded. Bipolar: the file's own bipolar channels (e.g. LA1-LA2) "
             "if it has any, otherwise adjacent-contact differences computed from the monopolar contacts.",
         )
-        c1, c2 = st.columns(2)
-        use_bp = c1.toggle("Bandpass", value=True)
-        use_notch = c2.toggle("Notch", value=True)
-        bp = st.slider("Bandpass (Hz)", 0.1, 500.0, (1.0, 70.0), 0.1, disabled=not use_bp)
-        notch_freq = st.radio("Line frequency (Hz)", [50, 60], horizontal=True, disabled=not use_notch)
+        st.caption("Bipolar" if bipolar else "Monopolar")
+        use_bp = st.toggle("Bandpass", value=True, key="filter_bandpass")
+        bp = None
+        if use_bp:
+            bp = st.slider(
+                "Bandpass (Hz)", 0.1, 500.0, (1.0, 70.0), 0.1,
+                key="filter_bandpass_range", persist_state="page",
+            )
+        use_notch = st.toggle("Notch", value=True, key="filter_notch")
+        notch_freq = None
+        if use_notch:
+            use_60_hz = st.toggle(
+                "60 Hz line frequency", value=False, key="filter_60_hz", persist_state="page",
+                help="Off: 50 Hz. On: 60 Hz.",
+            )
+            notch_freq = 60 if use_60_hz else 50
+            st.caption(f"Line frequency: {notch_freq} Hz")
         overlay_raw = st.toggle(
             "Overlay unfiltered traces",
             value=False,
             disabled=not (use_bp or use_notch),
             help="Draw the unfiltered signal in grey behind each filtered trace to see what the filters change.",
         )
-        gain = st.slider("Gain", 0.1, 10.0, 1.0, 0.1, help="Amplitude multiplier of every trace.")
-        row_px = st.slider("Row height (px)", 12, 80, 28, 2, help="Vertical space per channel; changes the plot height.")
 
     return dict(
         info=info,
@@ -850,9 +1017,9 @@ def sidebar_data_and_patient() -> dict:
         det_step_sec=det_step_sec,
         win=win,
         pad=pad,
-        bipolar=montage == "Bipolar",
-        bandpass=bp if use_bp else None,
-        notch=notch_freq if use_notch else None,
+        bipolar=bipolar,
+        bandpass=bp,
+        notch=notch_freq,
         overlay_raw=overlay_raw,
         gain=gain,
         row_px=row_px,
@@ -861,10 +1028,15 @@ def sidebar_data_and_patient() -> dict:
 
 def montage_pool(recording: Recording, bipolar: bool) -> tuple[list[str], bool]:
     """Channels offered for the montage, and whether bipolar pairs must be computed from them."""
-    file_bipolar = [c for c in recording.ch_names if is_bipolar_name(c)]
+    file_bipolar = [c for c in recording.ch_names if is_within_shaft_bipolar(c)]
     monopolar = [c for c in recording.ch_names if not is_bipolar_name(c)]
+    excluded = [c for c in recording.ch_names if is_bipolar_name(c) and not is_within_shaft_bipolar(c)]
+    if excluded:
+        st.warning("Excluded cross-electrode bipolar channels from bipolar detection and display: " + ", ".join(excluded))
     if bipolar and file_bipolar:
         return file_bipolar, False
+    if bipolar:
+        return monopolar, True
     return (monopolar or recording.ch_names), bipolar
 
 
@@ -1078,10 +1250,18 @@ def build_figure(times, data, raw, names, event: pd.Series, cfg: dict) -> go.Fig
         # Keep Plotly's legend mounted inside the plot area (hidden via JS) so clicking left y-axis
         # channel names triggers Plotly's native trace toggle while giving traces full horizontal width.
         legend=dict(x=1.0, xanchor="right", y=1.0, bgcolor="rgba(0,0,0,0)", itemsizing="constant"),
-        xaxis=dict(title="Time (s)", showgrid=True, gridcolor="#eee", zeroline=False),
+        dragmode="zoom",
+        xaxis=dict(
+            title="Time (s)", showgrid=True, gridcolor="#eee", zeroline=False,
+            range=[event.onset_sec - cfg["pad"], event.onset_sec + event.duration_sec + cfg["pad"]],
+            autorange=False,
+            uirevision=f"{event.event_id}:{cfg['pad']}:{st.session_state.get('trace_zoom_revision', 0)}",
+        ),
         yaxis=dict(
+            fixedrange=True,
             tickvals=offsets,
             ticktext=tick_labels,
+            tickfont=dict(size=16),
             # Explicit y-range keeps topmost/bottommost channel labels visible (and traces stationary)
             # when toggled off via clicking the left y-axis.
             range=[float(offsets[-1] - 0.85 * offset_step), float(offsets[0] + 0.85 * offset_step)]
@@ -1134,10 +1314,23 @@ def render_traces(recording: Recording, ev: pd.Series, channels: list[str], comp
     if not names:
         st.warning("No bipolar pairs can be formed from the selected channels.")
         return
-    st.plotly_chart(
-        build_figure(times, data, raw, names, ev, cfg),
-        width="stretch",
-        config={"scrollZoom": True, "displaylogo": False},
+    with st.container(key="trace_viewer"):
+        st.plotly_chart(
+            build_figure(times, data, raw, names, ev, cfg),
+            width="stretch",
+            key="trace_plot",
+            config={
+                "scrollZoom": True, "displaylogo": False,
+                "modeBarButtonsToRemove": ["autoScale2d", "pan2d", "select2d", "lasso2d"],
+            },
+        )
+    trace_zoom_bridge(
+        context=f"{recording.info.path}:{ev.event_id}",
+        onset=float(ev.onset_sec), duration=float(ev.duration_sec), padding=cfg["pad"],
+    )
+    st.caption(
+        "Touchpad/scroll or drag to zoom in time: adjusts context padding around the event (±0.5–10 s). "
+        "Home (Reset axes) or double-click resets padding to ±1 s. Gain and row height stay unchanged."
     )
     st.caption(plot_caption(recording.sfreq, raw, cfg, compute_bipolar, has_intensity=bool(_get_channel_scores(ev))))
 
@@ -1578,6 +1771,15 @@ def main() -> None:
         if sc[3].button("🔍 Scan full", disabled=not can_scan_more, width="stretch"):
             st.session_state.scan_action = "full"
             st.rerun()
+
+    coverage = (
+        f"scanned {scan_state['start_sec']:g}–{scan_state['scanned_until']:g} s"
+        if scan_state is not None else "all loaded expert annotations"
+    )
+    render_event_distribution(
+        cands, expert=cfg["source"] == SOURCE_EXPERT, coverage=coverage,
+        context=(str(info.path), mtime, cfg["source"], cfg["det_bipolar"], cfg["det_start_sec"]),
+    )
 
     n = len(cands)
     pinned = st.session_state.get("pinned_event")
