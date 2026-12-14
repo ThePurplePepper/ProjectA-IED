@@ -178,6 +178,47 @@ st.markdown(
         padding: 2px 8px;
         color: #334155;
     }
+    .st-key-display_controls [data-testid="stNumberInputContainer"] {
+        border: none;
+        border-radius: 0;
+        background: transparent;
+        box-shadow: none;
+        padding: 0;
+        height: 72px;
+        width: 184px;
+        gap: 12px;
+        align-items: center;
+        overflow: visible;
+    }
+    .st-key-display_controls [data-testid="stNumberInputField"] {
+        order: 1;
+        flex: 0 0 72px;
+        width: 72px;
+        height: 72px;
+        padding: 0;
+        text-align: center;
+        border: 1px solid rgba(128, 128, 128, 0.4);
+        border-radius: 50%;
+        background: rgba(128, 128, 128, 0.1);
+        font-size: 1rem;
+        font-weight: 600;
+    }
+    .st-key-display_controls [data-testid="stNumberInputContainer"] > div:has(> button) {
+        display: contents;
+    }
+    .st-key-display_controls [data-testid="stNumberInputContainer"] button {
+        flex: 0 0 40px;
+        width: 40px;
+        height: 40px;
+        border: 1px solid rgba(128, 128, 128, 0.4);
+        border-radius: 50%;
+    }
+    .st-key-display_controls [data-testid="stNumberInputStepDown"] { order: 0; }
+    .st-key-display_controls [data-testid="stNumberInputStepUp"] { order: 2; }
+    .st-key-display_controls [data-testid="stNumberInputField"]:focus-visible {
+        outline: 2px solid currentColor;
+        outline-offset: 2px;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -809,33 +850,53 @@ def sidebar_data_and_patient() -> dict:
             det_signs = [s for s in SIGN_NAMES if st.session_state.get(f"sign_cb_{s}", True)]
 
     with sb.expander("📈 Display", expanded=False):
-        win = float(
-            st.number_input(
+        with st.container(key="display_controls"):
+            win = st.number_input(
                 "Highlighted window (s)", 0.05, 10.0, 0.2, step=0.05,
+                key="display_window",
                 help="Duration of the highlighted candidate interval, centered on its detection or expert mark.",
             )
-        )
-        pad = st.slider("Context padding ± (s)", 0.5, 10.0, 1.0, 0.5)
-        montage = st.radio(
-            "Montage",
-            ["Monopolar", "Bipolar"],
-            horizontal=True,
+            pad = st.number_input(
+                "Context padding ± (s)", 0.5, 10.0, 1.0, step=0.5, format="%.1f", key="display_padding",
+            )
+            gain = st.number_input(
+                "Gain", 0.1, 10.0, 2.0, step=0.1, format="%.1f", key="display_gain",
+                help="Amplitude multiplier of every trace.",
+            )
+            row_px = st.number_input(
+                "Row height (px)", 12, 80, 36, step=2, key="display_row_height",
+                help="Vertical space per channel; changes the plot height.",
+            )
+
+    with sb.expander("🎛️ Filters", expanded=False):
+        bipolar = st.toggle(
+            "Bipolar montage", value=False, key="filter_bipolar",
             help="Monopolar: single contacts as recorded. Bipolar: the file's own bipolar channels (e.g. LA1-LA2) "
             "if it has any, otherwise adjacent-contact differences computed from the monopolar contacts.",
         )
-        c1, c2 = st.columns(2)
-        use_bp = c1.toggle("Bandpass", value=True)
-        use_notch = c2.toggle("Notch", value=True)
-        bp = st.slider("Bandpass (Hz)", 0.1, 500.0, (1.0, 70.0), 0.1, disabled=not use_bp)
-        notch_freq = st.radio("Line frequency (Hz)", [50, 60], horizontal=True, disabled=not use_notch)
+        st.caption("Bipolar" if bipolar else "Monopolar")
+        use_bp = st.toggle("Bandpass", value=True, key="filter_bandpass")
+        bp = None
+        if use_bp:
+            bp = st.slider(
+                "Bandpass (Hz)", 0.1, 500.0, (1.0, 70.0), 0.1,
+                key="filter_bandpass_range", persist_state="page",
+            )
+        use_notch = st.toggle("Notch", value=True, key="filter_notch")
+        notch_freq = None
+        if use_notch:
+            use_60_hz = st.toggle(
+                "60 Hz line frequency", value=False, key="filter_60_hz", persist_state="page",
+                help="Off: 50 Hz. On: 60 Hz.",
+            )
+            notch_freq = 60 if use_60_hz else 50
+            st.caption(f"Line frequency: {notch_freq} Hz")
         overlay_raw = st.toggle(
             "Overlay unfiltered traces",
             value=False,
             disabled=not (use_bp or use_notch),
             help="Draw the unfiltered signal in grey behind each filtered trace to see what the filters change.",
         )
-        gain = st.slider("Gain", 0.1, 10.0, 2.0, 0.1, help="Amplitude multiplier of every trace.")
-        row_px = st.slider("Row height (px)", 12, 80, 36, 2, help="Vertical space per channel; changes the plot height.")
 
     return dict(
         info=info,
@@ -850,9 +911,9 @@ def sidebar_data_and_patient() -> dict:
         det_step_sec=det_step_sec,
         win=win,
         pad=pad,
-        bipolar=montage == "Bipolar",
-        bandpass=bp if use_bp else None,
-        notch=notch_freq if use_notch else None,
+        bipolar=bipolar,
+        bandpass=bp,
+        notch=notch_freq,
         overlay_raw=overlay_raw,
         gain=gain,
         row_px=row_px,

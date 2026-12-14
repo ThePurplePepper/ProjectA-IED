@@ -80,7 +80,7 @@ class AnnotatorSidebarTest(unittest.TestCase):
         app = self.app
         self.assertEqual(next(w for w in app.sidebar.number_input if w.label == "Highlighted window (s)").value, 0.2)
         for label, expected in (("Context padding ± (s)", 1.0), ("Gain", 2.0), ("Row height (px)", 36)):
-            self.assertEqual(next(w for w in app.sidebar.slider if w.label == label).value, expected)
+            self.assertEqual(next(w for w in app.sidebar.number_input if w.label == label).value, expected)
 
         app.slider(key="det_thr_slider").set_value(0.35).run()
         for source in ("Suspected IEDs (Multi-Sign Detector)", "Expert annotations (BIDS events)"):
@@ -96,6 +96,67 @@ class AnnotatorSidebarTest(unittest.TestCase):
                 self.assertEqual(layout["height"], max(300, 36 * len(layout["yaxis"]["ticktext"]) + 120))
                 window = layout["shapes"][0]
                 self.assertAlmostEqual(window["x1"] - window["x0"], 0.2)
+
+    def test_display_sections_and_steppers(self) -> None:
+        app = self.app
+        display = next(e for e in app.sidebar.expander if e.label == "📈 Display")
+        filters = next(e for e in app.sidebar.expander if e.label == "🎛️ Filters")
+        self.assertEqual(
+            [w.label for w in display.number_input],
+            ["Highlighted window (s)", "Context padding ± (s)", "Gain", "Row height (px)"],
+        )
+        self.assertFalse(display.slider)
+        self.assertFalse(display.toggle)
+        self.assertEqual([w.label for w in filters.slider], ["Bandpass (Hz)"])
+        self.assertFalse(filters.radio)
+        for key, initial, step in (
+            ("display_window", 0.2, 0.05), ("display_padding", 1.0, 0.5),
+            ("display_gain", 2.0, 0.1), ("display_row_height", 36, 2),
+        ):
+            with self.subTest(key=key):
+                app.number_input(key=key).increment().run()
+                self.assertFalse(app.exception)
+                self.assertAlmostEqual(app.number_input(key=key).value, initial + step)
+                app.number_input(key=key).decrement().run()
+                self.assertFalse(app.exception)
+                self.assertAlmostEqual(app.number_input(key=key).value, initial)
+
+    def test_filters_hide_and_restore_settings(self) -> None:
+        app = self.app
+        app.sidebar.radio[0].set_value("Expert annotations (BIDS events)").run()
+        self.assertFalse(app.toggle(key="filter_bipolar").value)
+        self.assertFalse(app.toggle(key="filter_60_hz").value)
+        app.slider(key="filter_bandpass_range").set_range(2.0, 80.0).run()
+        app.toggle(key="filter_60_hz").set_value(True).run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any("Line frequency: 60 Hz" in c.value for c in app.sidebar.caption))
+        overlay = next(w for w in app.sidebar.toggle if w.label == "Overlay unfiltered traces")
+        overlay.set_value(True).run()
+        app.toggle(key="filter_bandpass").set_value(False).run()
+        app.toggle(key="filter_notch").set_value(False).run()
+        self.assertFalse(app.exception)
+        self.assertNotIn("Bandpass (Hz)", [w.label for w in app.sidebar.slider])
+        self.assertNotIn("60 Hz line frequency", [w.label for w in app.sidebar.toggle])
+        self.assertTrue(next(w for w in app.sidebar.toggle if w.label == "Overlay unfiltered traces").disabled)
+        figures = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+        trace_plot = next(fig for fig in figures if "ticktext" in fig["layout"].get("yaxis", {}))
+        self.assertEqual(len(trace_plot["data"]), len(trace_plot["layout"]["yaxis"]["ticktext"]))
+
+        app.toggle(key="filter_bandpass").set_value(True).run()
+        app.toggle(key="filter_notch").set_value(True).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(tuple(app.slider(key="filter_bandpass_range").value), (2.0, 80.0))
+        self.assertTrue(app.toggle(key="filter_60_hz").value)
+        self.assertFalse(next(w for w in app.sidebar.toggle if w.label == "Overlay unfiltered traces").disabled)
+        figures = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+        trace_plot = next(fig for fig in figures if "ticktext" in fig["layout"].get("yaxis", {}))
+        self.assertEqual(len(trace_plot["data"]), 2 * len(trace_plot["layout"]["yaxis"]["ticktext"]))
+
+        app.toggle(key="filter_bipolar").set_value(True).run()
+        self.assertFalse(app.exception)
+        figures = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+        trace_plot = next(fig for fig in figures if "ticktext" in fig["layout"].get("yaxis", {}))
+        self.assertTrue(all(trace["name"] == "A1-A2" for trace in trace_plot["data"]))
 
     def test_recording_source_and_display_controls(self) -> None:
         app = self.app
