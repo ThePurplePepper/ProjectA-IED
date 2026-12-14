@@ -85,6 +85,12 @@ def is_bipolar_name(name: str) -> bool:
     return bipolar_parts(name) is not None
 
 
+def is_within_shaft_bipolar(name: str) -> bool:
+    """Whether a bipolar channel joins two contacts on the same electrode."""
+    parts = bipolar_parts(name)
+    return parts is not None and split_contact(parts[0])[0] == split_contact(parts[1])[0]
+
+
 def shaft_of(name: str) -> str:
     """Electrode shaft of a contact (``"LA2"`` -> ``"LA"``) or bipolar channel (``"LA1-LA2"`` -> ``"LA"``)."""
     parts = bipolar_parts(name)

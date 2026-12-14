@@ -40,6 +40,7 @@ from ied_detector.signal_utils import (
     bipolar_parts,
     group_by_shaft,
     is_bipolar_name,
+    is_within_shaft_bipolar,
     notch,
     robust_scale,
     select_event_neighborhood,
@@ -761,7 +762,7 @@ def sidebar_data_and_patient() -> dict:
 
         det_thr = 0.40
         det_use_mc = True
-        det_bipolar = False
+        det_bipolar = True
         det_signs = list(SIGN_NAMES)
         det_start_sec = 0.0
         det_step_sec = 60.0
@@ -794,6 +795,7 @@ def sidebar_data_and_patient() -> dict:
             det_montage = st.radio(
                 "Detector montage",
                 ["Monopolar", "Bipolar"],
+                index=1,
                 horizontal=True,
                 help="Papers 1 & 2 use monopolar; switch to Bipolar if common-mode noise is heavy.",
             )
@@ -837,6 +839,7 @@ def sidebar_data_and_patient() -> dict:
             det_montage = st.radio(
                 "Detector montage (for scoring)",
                 ["Monopolar", "Bipolar"],
+                index=1,
                 horizontal=True,
                 key="expert_det_montage",
             )
@@ -870,7 +873,7 @@ def sidebar_data_and_patient() -> dict:
 
     with sb.expander("🎛️ Filters", expanded=False):
         bipolar = st.toggle(
-            "Bipolar montage", value=False, key="filter_bipolar",
+            "Bipolar montage", value=True, key="filter_bipolar",
             help="Monopolar: single contacts as recorded. Bipolar: the file's own bipolar channels (e.g. LA1-LA2) "
             "if it has any, otherwise adjacent-contact differences computed from the monopolar contacts.",
         )
@@ -922,10 +925,15 @@ def sidebar_data_and_patient() -> dict:
 
 def montage_pool(recording: Recording, bipolar: bool) -> tuple[list[str], bool]:
     """Channels offered for the montage, and whether bipolar pairs must be computed from them."""
-    file_bipolar = [c for c in recording.ch_names if is_bipolar_name(c)]
+    file_bipolar = [c for c in recording.ch_names if is_within_shaft_bipolar(c)]
     monopolar = [c for c in recording.ch_names if not is_bipolar_name(c)]
+    excluded = [c for c in recording.ch_names if is_bipolar_name(c) and not is_within_shaft_bipolar(c)]
+    if excluded:
+        st.warning("Excluded cross-electrode bipolar channels from bipolar detection and display: " + ", ".join(excluded))
     if bipolar and file_bipolar:
         return file_bipolar, False
+    if bipolar:
+        return monopolar, True
     return (monopolar or recording.ch_names), bipolar
 
 

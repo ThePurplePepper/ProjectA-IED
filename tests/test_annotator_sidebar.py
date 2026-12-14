@@ -124,7 +124,8 @@ class AnnotatorSidebarTest(unittest.TestCase):
     def test_filters_hide_and_restore_settings(self) -> None:
         app = self.app
         app.sidebar.radio[0].set_value("Expert annotations (BIDS events)").run()
-        self.assertFalse(app.toggle(key="filter_bipolar").value)
+        self.assertTrue(app.toggle(key="filter_bipolar").value)
+        self.assertEqual(next(w for w in app.sidebar.radio if w.label == "Detector montage (for scoring)").value, "Bipolar")
         self.assertFalse(app.toggle(key="filter_60_hz").value)
         app.slider(key="filter_bandpass_range").set_range(2.0, 80.0).run()
         app.toggle(key="filter_60_hz").set_value(True).run()
@@ -152,6 +153,11 @@ class AnnotatorSidebarTest(unittest.TestCase):
         trace_plot = next(fig for fig in figures if "ticktext" in fig["layout"].get("yaxis", {}))
         self.assertEqual(len(trace_plot["data"]), 2 * len(trace_plot["layout"]["yaxis"]["ticktext"]))
 
+        app.toggle(key="filter_bipolar").set_value(False).run()
+        self.assertFalse(app.exception)
+        figures = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+        trace_plot = next(fig for fig in figures if "ticktext" in fig["layout"].get("yaxis", {}))
+        self.assertEqual({trace["name"] for trace in trace_plot["data"]}, {"A1", "A2"})
         app.toggle(key="filter_bipolar").set_value(True).run()
         self.assertFalse(app.exception)
         figures = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
@@ -160,6 +166,7 @@ class AnnotatorSidebarTest(unittest.TestCase):
 
     def test_recording_source_and_display_controls(self) -> None:
         app = self.app
+        self.assertEqual(next(w for w in app.sidebar.radio if w.label == "Detector montage").value, "Bipolar")
         self.assertNotIn("Layout", [w.label for w in app.sidebar.selectbox])
         self.assertNotIn("Fallback sfreq (Hz, 0 = none)", [w.label for w in app.sidebar.number_input])
         self.assertNotIn("Min co-active channels", [w.label for w in app.sidebar.slider])
@@ -173,6 +180,7 @@ class AnnotatorSidebarTest(unittest.TestCase):
         self.assertEqual(duration.value, "0.600")
 
         app.selectbox(key="recording_sel").select_index(1).run()
+        app.slider(key="det_thr_slider").set_value(0.35).run()
         self.assertFalse(app.exception)
         self.assertFalse(app.error)
         self.assertNotIn("Layout", [w.label for w in app.sidebar.selectbox])
@@ -192,6 +200,18 @@ class AnnotatorSidebarTest(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertFalse(app.error)
         self.assertNotIn("Layout", [w.label for w in app.sidebar.selectbox])
+
+    def test_stored_bipolar_display_excludes_cross_electrode_pairs(self) -> None:
+        names = ["P5-11-P5-12", "P5-12 - P6-1", "P6-1-P6-2"]
+        data = np.random.default_rng(42).normal(size=(3, 256 * 4))
+        write_parquet_recording(Path(self.tmp.name) / "cross.parquet", data, names, 256)
+        self.app.run()
+        self.app.selectbox(key="recording_sel").select_index(1).run()
+        self.app.slider(key="det_thr_slider").set_value(0.35).run()
+        self.assertFalse(self.app.exception)
+        self.assertTrue(any("Excluded cross-electrode bipolar channels" in w.value for w in self.app.warning))
+        channels = next(w for w in self.app.sidebar.multiselect if w.label == "Channels")
+        self.assertEqual(set(channels.options), {"P5-11-P5-12", "P6-1-P6-2"})
 
     def test_channel_display_mode_defaults_and_switches_without_scan(self) -> None:
         app = self.app
