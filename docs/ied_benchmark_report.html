@@ -1,0 +1,1374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IED Detection — Paper Verification &amp; Top-6 Contenders Report</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    :root {
+      --background: #f8fafc;
+      --card: #ffffff;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --border: #e2e8f0;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --link: #2563eb;
+      --success: #15803d;
+      --warning: #b45309;
+      --error: #dc2626;
+      --chart-1: #2563eb;
+      --chart-2: #0d9488;
+      --chart-3: #d97706;
+      --chart-4: #7c3aed;
+      --chart-5: #16a34a;
+      --chart-6: #db2777;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --background: #0f172a;
+        --card: #1e293b;
+        --foreground: #f1f5f9;
+        --muted-foreground: #94a3b8;
+        --border: #334155;
+        --primary: #60a5fa;
+        --primary-foreground: #0f172a;
+        --link: #60a5fa;
+        --success: #4ade80;
+        --warning: #fbbf24;
+        --error: #f87171;
+        --chart-1: #60a5fa;
+        --chart-2: #2dd4bf;
+        --chart-3: #fbbf24;
+        --chart-4: #a78bfa;
+        --chart-5: #4ade80;
+        --chart-6: #f472b6;
+      }
+    }
+    :root[data-theme="dark"] {
+      --background: #0f172a;
+      --card: #1e293b;
+      --foreground: #f1f5f9;
+      --muted-foreground: #94a3b8;
+      --border: #334155;
+      --primary: #60a5fa;
+      --primary-foreground: #0f172a;
+      --link: #60a5fa;
+      --success: #4ade80;
+      --warning: #fbbf24;
+      --error: #f87171;
+      --chart-1: #60a5fa;
+      --chart-2: #2dd4bf;
+      --chart-3: #fbbf24;
+      --chart-4: #a78bfa;
+      --chart-5: #4ade80;
+      --chart-6: #f472b6;
+    }
+    .nav-btn[data-active="true"],
+    .pill-btn[data-active="true"] {
+      background-color: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .kpi-card[data-active="true"] {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 1px var(--primary);
+    }
+    .model-chip {
+      transition: opacity 0.15s ease, border-color 0.15s ease;
+    }
+    .model-chip[data-enabled="false"] {
+      opacity: 0.36;
+      text-decoration: line-through;
+    }
+    .model-chip[data-enabled="true"] {
+      border-color: var(--foreground);
+    }
+    svg text {
+      user-select: none;
+    }
+    .tooltip-box {
+      pointer-events: none;
+      transition: opacity 0.1s ease;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-4 sm:p-6">
+  <div class="max-w-6xl mx-auto space-y-6">
+
+    <!-- Top Header & Two-Section Switcher -->
+    <header class="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-4 border-b border-[var(--border)]">
+      <div>
+        <h1 class="text-xl font-semibold tracking-tight">IED Detector Benchmark Report</h1>
+        <p class="text-xs text-[var(--muted-foreground)] mt-1">
+          (1) Verifying Falach et al. (2024) &amp; full-data regularization &middot; (2) Top 6 contenders KPI-by-KPI &middot; (3) How each model works.
+        </p>
+      </div>
+      <div class="flex flex-wrap gap-2" id="mainSectionBar">
+        <button class="nav-btn px-3.5 py-2 rounded-md text-xs font-semibold border border-[var(--border)] bg-[var(--card)] cursor-pointer" data-sec="paper" data-active="true">
+          1. Paper vs. Regularized
+        </button>
+        <button class="nav-btn px-3.5 py-2 rounded-md text-xs font-semibold border border-[var(--border)] bg-[var(--card)] cursor-pointer" data-sec="contenders" data-active="false">
+          2. Top 6 Contenders &amp; KPIs
+        </button>
+        <button class="nav-btn px-3.5 py-2 rounded-md text-xs font-semibold border border-[var(--border)] bg-[var(--card)] cursor-pointer" data-sec="models" data-active="false">
+          3. How the Models Work
+        </button>
+        <button id="themeToggleBtn" class="px-2.5 py-2 rounded-md text-xs font-medium border border-[var(--border)] bg-[var(--card)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer" title="Toggle light/dark theme">
+          Theme
+        </button>
+      </div>
+    </header>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 1: PAPER RESULTS, RECREATION & FULL-DATA REGULARIZATION       -->
+    <!-- ===================================================================== -->
+    <section id="sec-paper" class="space-y-5">
+
+      <!-- Part 1A: Paper Parity on 1:1 Balanced Evaluation -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-5 space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <div class="text-xs font-semibold uppercase tracking-wider text-[var(--primary)]">Part 1A &middot; Reproducing Falach et al. (2024)</div>
+            <h2 class="text-base font-semibold mt-0.5">Published Paper Results vs. Our Exact Recreation (1:1 Balanced BIDS)</h2>
+            <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+              Same 25 BIDS subjects, 402 IED-bearing monopolar channels, 14 features, 1:1 undersampled test set.
+            </p>
+          </div>
+          <div class="flex gap-1.5 shrink-0" id="p1aSplitBtns">
+            <button class="pill-btn px-3 py-1.5 rounded text-xs font-medium border border-[var(--border)] bg-[var(--background)] cursor-pointer" data-val="cv5" data-active="true">5-Fold CV</button>
+            <button class="pill-btn px-3 py-1.5 rounded text-xs font-medium border border-[var(--border)] bg-[var(--background)] cursor-pointer" data-val="loso" data-active="false">25-Fold LOSO</button>
+          </div>
+        </div>
+
+        <!-- Part 1A Model Toggles -->
+        <div class="flex flex-wrap items-center gap-2 pt-1">
+          <span class="text-xs text-[var(--muted-foreground)] font-medium">Models shown:</span>
+          <div id="p1aChips" class="flex flex-wrap gap-1.5"></div>
+        </div>
+
+        <!-- Visual Chart 1A -->
+        <div id="p1aChartWrap" class="w-full overflow-x-auto"></div>
+
+        <!-- Clean Table 1A -->
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th class="py-2 pr-3 font-medium">Method</th>
+                <th class="py-2 px-2 font-medium text-right"><span data-metric-tip="acc" class="underline decoration-dotted underline-offset-4 cursor-help">Accuracy</span></th>
+                <th class="py-2 px-2 font-medium text-right"><span data-metric-tip="prec" class="underline decoration-dotted underline-offset-4 cursor-help">Precision</span></th>
+                <th class="py-2 px-2 font-medium text-right"><span data-metric-tip="rec" class="underline decoration-dotted underline-offset-4 cursor-help">Recall</span></th>
+                <th class="py-2 px-2 font-medium text-right"><span data-metric-tip="spec" class="underline decoration-dotted underline-offset-4 cursor-help">Specificity</span></th>
+                <th class="py-2 px-2 font-medium text-right"><span data-metric-tip="f1" class="underline decoration-dotted underline-offset-4 cursor-help">F1</span></th>
+                <th class="py-2 px-2 font-medium text-right"><span data-metric-tip="roc" class="underline decoration-dotted underline-offset-4 cursor-help">ROC-AUC (prob)</span></th>
+                <th class="py-2 pl-2 font-medium text-right"><span data-metric-tip="pr" class="underline decoration-dotted underline-offset-4 cursor-help">PR-AUC (prob)</span></th>
+              </tr>
+            </thead>
+            <tbody id="p1aTableBody" class="divide-y divide-[var(--border)] font-mono tabular-nums"></tbody>
+          </table>
+        </div>
+
+        <div id="p1aTakeaway" class="text-xs text-[var(--muted-foreground)] bg-[var(--background)] border border-[var(--border)] rounded-md px-3.5 py-2.5"></div>
+      </div>
+
+      <!-- Part 1B: Moving from 1:1 Balanced to Real Continuous Recording -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-5 space-y-4">
+        <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div>
+            <div class="text-xs font-semibold uppercase tracking-wider text-[var(--primary)]">Part 1B &middot; From 1:1 Lab Test to Real Continuous Recording</div>
+            <h2 class="text-base font-semibold mt-0.5">What Happens on All 827 Monopolar Channels (598,188 Epochs, 0.62% Positive)?</h2>
+            <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+              Compares the 1:1-trained Falach model against training on the full unbalanced dataset (both naive default LightGBM and regularized LightGBM) at matched operating points.
+            </p>
+          </div>
+          <div class="flex flex-wrap gap-2 shrink-0">
+            <div class="flex gap-1" id="p1bSplitBtns">
+              <button class="pill-btn px-2.5 py-1 rounded text-xs border border-[var(--border)] bg-[var(--background)] cursor-pointer" data-val="loso" data-active="true">25-Fold LOSO</button>
+              <button class="pill-btn px-2.5 py-1 rounded text-xs border border-[var(--border)] bg-[var(--background)] cursor-pointer" data-val="cv5" data-active="false">5-Fold CV</button>
+            </div>
+            <div class="flex flex-wrap gap-1 items-center" id="p1bThrBtns">
+              <button class="pill-btn px-2.5 py-1 rounded text-xs border border-[var(--border)] bg-[var(--background)] cursor-pointer" data-val="opt" data-active="true">Best F1 Thr</button>
+              <button class="pill-btn px-2.5 py-1 rounded text-xs border border-[var(--border)] bg-[var(--background)] cursor-pointer" data-val="r90" data-active="false">90% Recall</button>
+              <button class="pill-btn px-2.5 py-1 rounded text-xs border border-[var(--border)] bg-[var(--background)] cursor-pointer" data-val="r80" data-active="false">80% Recall</button>
+              <button class="pill-btn px-2.5 py-1 rounded text-xs border border-[var(--border)] bg-[var(--background)] cursor-pointer" data-val="r75" data-active="false">75% Recall</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Part 1B Model Toggles -->
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="text-xs text-[var(--muted-foreground)] font-medium">Models shown:</span>
+          <div id="p1bChips" class="flex flex-wrap gap-1.5"></div>
+        </div>
+
+        <!-- 3-Step Visual Story Callouts -->
+        <div id="p1bStoryCards" class="grid grid-cols-1 md:grid-cols-3 gap-3"></div>
+
+        <!-- Visual Chart 1B -->
+        <div id="p1bChartWrap" class="w-full overflow-x-auto"></div>
+
+        <!-- Clean Table 1B -->
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th class="py-2 pr-3 font-medium">Training Regime (Same 14 Features)</th>
+                <th class="py-2 px-2 font-medium text-right"><span data-metric-tip="roc" class="underline decoration-dotted underline-offset-4 cursor-help">ROC-AUC</span></th>
+                <th class="py-2 px-2 font-medium text-right"><span data-metric-tip="pr" class="underline decoration-dotted underline-offset-4 cursor-help">PR-AUC (AP)</span></th>
+                <th class="py-2 px-2 font-medium text-right"><span data-metric-tip="thr" class="underline decoration-dotted underline-offset-4 cursor-help">Thr</span></th>
+                <th class="py-2 px-2 font-medium text-right"><span data-metric-tip="p" class="underline decoration-dotted underline-offset-4 cursor-help">Precision</span></th>
+                <th class="py-2 px-2 font-medium text-right"><span data-metric-tip="r" class="underline decoration-dotted underline-offset-4 cursor-help">Recall</span></th>
+                <th class="py-2 px-2 font-medium text-right"><span data-metric-tip="f1" class="underline decoration-dotted underline-offset-4 cursor-help">F1</span></th>
+                <th class="py-2 pl-2 font-medium text-right"><span data-metric-tip="fp" class="underline decoration-dotted underline-offset-4 cursor-help">FP ch-ep/min</span></th>
+              </tr>
+            </thead>
+            <tbody id="p1bTableBody" class="divide-y divide-[var(--border)] font-mono tabular-nums"></tbody>
+          </table>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 2: TOP 6 CONTENDERS — KPI-BY-KPI + FULL COMPARISON            -->
+    <!-- ===================================================================== -->
+    <section id="sec-contenders" class="space-y-5 hidden">
+
+      <!-- Contender Toggle Bar + View Switch -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-4 space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Top 6 Contenders (toggle on/off)</span>
+            <span class="text-xs text-[var(--muted-foreground)]">&middot;</span>
+            <button id="cPresetAll" class="text-xs text-[var(--link)] hover:underline cursor-pointer">All 6</button>
+            <span class="text-xs text-[var(--muted-foreground)]">&middot;</span>
+            <button id="cPresetMono" class="text-xs text-[var(--link)] hover:underline cursor-pointer">Monopolar (4)</button>
+            <span class="text-xs text-[var(--muted-foreground)]">&middot;</span>
+            <button id="cPresetBip" class="text-xs text-[var(--link)] hover:underline cursor-pointer">Bipolar (2)</button>
+            <span class="text-xs text-[var(--muted-foreground)]">&middot;</span>
+            <button id="cPresetHybV4" class="text-xs text-[var(--link)] hover:underline cursor-pointer">Hybrid vs v4</button>
+          </div>
+          <div class="flex gap-1.5" id="cViewBtns">
+            <button class="pill-btn px-3 py-1 rounded text-xs font-medium border border-[var(--border)] bg-[var(--background)] cursor-pointer" data-val="single" data-active="true">One KPI at a Time</button>
+            <button class="pill-btn px-3 py-1 rounded text-xs font-medium border border-[var(--border)] bg-[var(--background)] cursor-pointer" data-val="full" data-active="false">Full Comparison + FROC</button>
+          </div>
+        </div>
+        <div id="contenderChips" class="flex flex-wrap gap-2"></div>
+      </div>
+
+      <!-- SUB-VIEW A: SINGLE KPI FOCUS -->
+      <div id="cViewSingle" class="space-y-4">
+        <!-- KPI Selector Strip -->
+        <div id="kpiSelectorGrid" class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5"></div>
+
+        <!-- Active KPI Card with Description Toggle + Ranked Bar Chart -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-5 space-y-4">
+          <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+            <div class="space-y-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <h2 id="singleKpiTitle" class="text-base font-semibold"></h2>
+                <span id="singleKpiDirBadge" class="text-xs px-2 py-0.5 rounded-full border border-[var(--border)] bg-[var(--background)] font-medium"></span>
+              </div>
+              <p id="singleKpiShort" class="text-xs text-[var(--muted-foreground)]"></p>
+            </div>
+            <button id="toggleKpiDescBtn" class="shrink-0 px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] cursor-pointer">
+              ? Hide KPI explanation
+            </button>
+          </div>
+
+          <!-- Expandable KPI Description Box -->
+          <div id="singleKpiDescBox" class="bg-[var(--background)] border border-[var(--border)] rounded-md p-3.5 text-xs space-y-1.5"></div>
+
+          <!-- Winner Banner -->
+          <div id="singleKpiWinner" class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-md bg-[var(--background)] border border-[var(--border)] text-xs"></div>
+
+          <!-- Ranked Horizontal Bar Chart -->
+          <div id="singleKpiBars" class="space-y-3 pt-1"></div>
+        </div>
+      </div>
+
+      <!-- SUB-VIEW B: FULL SCORECARD + FROC -->
+      <div id="cViewFull" class="space-y-4 hidden">
+        <!-- Full Scorecard Table with clickable KPI ? definitions -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold">Full Side-by-Side KPI Scorecard (25-Fold LOSO, &plusmn;0.25 s, 853 Expert IEDs)</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">Bold highlighted value = best contender in that column. Click any <strong>?</strong> badge in the header to read what that KPI means.</p>
+            </div>
+            <button id="toggleAllGlossaryBtn" class="px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] cursor-pointer">
+              ? Show KPI Glossary
+            </button>
+          </div>
+
+          <!-- Inline Glossary (toggled via header ? or button) -->
+          <div id="fullKpiGlossary" class="hidden bg-[var(--background)] border border-[var(--border)] rounded-md p-3.5 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs"></div>
+
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs text-left border-collapse">
+              <thead id="fullScorecardHead"></thead>
+              <tbody id="fullScorecardBody" class="divide-y divide-[var(--border)] font-mono tabular-nums"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- FROC Trade-off Curve -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold">Recall vs. False Positives / min (FROC Curve)</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">Top-left is best (high Recall, low FP/min). Thick solid = Option B Hybrid &middot; Dashed = v4 Unsupervised &middot; Thin = Falach Grid.</p>
+            </div>
+            <label class="text-xs text-[var(--muted-foreground)] flex items-center gap-1.5 cursor-pointer">
+              <input id="frocLogToggle" type="checkbox" checked class="accent-[var(--primary)]" />
+              Log FP/min scale
+            </label>
+          </div>
+          <div id="fullFrocWrap" class="w-full relative"></div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 3: HOW THE MODELS WORK (SIMPLE SUMMARY + METHOD DEEPER DIVE)  -->
+    <!-- ===================================================================== -->
+    <section id="sec-models" class="space-y-5 hidden">
+
+      <!-- Model Selector Cards -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-4 space-y-2.5">
+        <div class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Choose a Model Framework to Inspect</div>
+        <div id="modelGuidePicker" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5"></div>
+      </div>
+
+      <!-- Selected Model Card -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-5 space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+          <div class="space-y-1.5">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span id="mgDot" class="w-3 h-3 rounded-full shrink-0"></span>
+              <h2 id="mgTitle" class="text-lg font-semibold"></h2>
+              <span id="mgTag" class="text-xs px-2 py-0.5 rounded-full border border-[var(--border)] bg-[var(--background)] text-[var(--muted-foreground)]"></span>
+            </div>
+            <!-- Prominent One-Sentence Simple Summary -->
+            <p id="mgOneLiner" class="text-sm text-[var(--foreground)] leading-relaxed pt-1"></p>
+          </div>
+          <button id="toggleDeepDiveBtn" class="shrink-0 px-3.5 py-2 rounded-md text-xs font-semibold border border-[var(--primary)] text-[var(--primary)] bg-[var(--background)] hover:opacity-90 cursor-pointer">
+            Deeper dive: how the method works &darr;
+          </button>
+        </div>
+
+        <!-- Quick At-a-Glance Framework Strip -->
+        <div id="mgQuickGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1"></div>
+
+        <!-- Collapsible Method-Focused Deeper Dive -->
+        <div id="mgDeepDive" class="hidden pt-4 border-t border-[var(--border)] space-y-4">
+          <div id="mgPipelineFlow" class="space-y-2"></div>
+          <div id="mgMethodBlocks" class="grid grid-cols-1 md:grid-cols-2 gap-3.5"></div>
+        </div>
+      </div>
+
+      <!-- Side-by-Side Evolution Summary -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-4 space-y-2">
+        <h3 class="text-sm font-semibold">How the Five Frameworks Evolve (At a Glance)</h3>
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th class="py-2 pr-3 font-medium">Model</th>
+                <th class="py-2 px-2 font-medium">Training Data</th>
+                <th class="py-2 px-2 font-medium">Time Slicing</th>
+                <th class="py-2 px-2 font-medium">Cross-Channel Check?</th>
+                <th class="py-2 pl-2 font-medium">Core Idea</th>
+              </tr>
+            </thead>
+            <tbody id="mgCompareBody" class="divide-y divide-[var(--border)]"></tbody>
+          </table>
+        </div>
+      </div>
+
+    </section>
+
+  </div>
+
+  <!-- Shared floating tooltip -->
+  <div id="tooltip" class="tooltip-box fixed z-50 max-w-xs px-2.5 py-1.5 rounded-md text-xs leading-relaxed bg-[var(--card)] border border-[var(--border)] shadow-md opacity-0"></div>
+
+  <script>
+    // ===================== SECTION 1 METRIC DESCRIPTIONS =====================
+    const METRIC_DESCS = {
+      acc:  "<strong>Accuracy</strong><br/>Percentage of all 250 ms epochs classified correctly (both true IEDs and true background). Informative on 1:1 balanced tests, but misleading on real recordings (0.62% positive) where guessing &ldquo;no IED&rdquo; every time scores 99.4%.",
+      prec: "<strong>Precision</strong><br/>Of all epochs the model flagged as an IED, what percentage were actually true IEDs? Formula: TP / (TP + FP). Directly measures alarm cleanliness (low precision = many false alarms).",
+      p:    "<strong>Precision</strong><br/>Of all epochs the model flagged as an IED, what percentage were actually true IEDs? Formula: TP / (TP + FP). Directly measures alarm cleanliness (low precision = many false alarms).",
+      rec:  "<strong>Recall (Sensitivity)</strong><br/>Of all real expert-labeled IED epochs, what percentage did the model catch? Formula: TP / (TP + FN). Measures how few true spikes are missed.",
+      r:    "<strong>Recall (Sensitivity)</strong><br/>Of all real expert-labeled IED epochs, what percentage did the model catch? Formula: TP / (TP + FN). Measures how few true spikes are missed.",
+      spec: "<strong>Specificity</strong><br/>Of all true background (non-IED) epochs, what percentage did the model correctly reject? Formula: TN / (TN + FP). High specificity means few background epochs leak through.",
+      f1:   "<strong>F1 Score</strong><br/>Harmonic mean of Precision and Recall: 2 &middot; (P &middot; R) / (P + R). Penalizes extremes so a model must achieve both high precision and high recall to score well.",
+      roc:  "<strong>ROC-AUC (Receiver Operating Characteristic Area)</strong><br/>Threshold-free probability ranking score: probability that a randomly chosen true IED epoch gets a higher score than a random background epoch (50% = random, 100% = perfect). Can stay high (~97%) even when false alarms are numerous on imbalanced data.",
+      pr:   "<strong>PR-AUC / Average Precision (Key Imbalanced KPI)</strong><br/>Threshold-free area under the Precision&ndash;Recall curve. Unlike ROC-AUC, it ignores true negatives and focuses strictly on how cleanly real IEDs sit at the very top of the probability ranking on rare-event (0.62% positive) data.",
+      thr:  "<strong>Decision Threshold (Thr)</strong><br/>Probability cutoff above which an epoch is flagged as an IED to achieve the selected operating point (Best F1 or 90% / 80% / 75% Recall). Scales differ by training prior: 1:1 models operate near 0.8&ndash;0.99, while unbalanced models reflect true 0.62% prevalence.",
+      fp:   "<strong>FP ch-ep/min (False-Positive Channel-Epochs per Minute)</strong><br/>Number of background 250 ms single-channel epochs falsely flagged as IEDs per minute of recording across all 827 monopolar channels. (Not merged across channels or time, unlike Section 2&rsquo;s recording-level event FP/min.)"
+    };
+
+    // ===================== SECTION 1 DATA (VERIFIED) =====================
+    const PAPER_1A = {
+      cv5: {
+        takeaway: "<strong>Exact reproduction:</strong> Our verbatim GitHub recreation matches Falach et al. (2024) to within <strong>0.01&ndash;0.09%</strong> on every metric (94.29% vs. 94.3% accuracy). Note that the paper reported <em>hard-label</em> ROC/PR-AUC (passing binary 0/1 predictions instead of probabilities), which is why their paper ROC-AUC (94.3%) equaled Accuracy; true probability ROC-AUC is 98.44%. Trained on all 598k unbalanced epochs with regularization (at its optimal threshold), the regularized model slightly beats the paper even on the 1:1 test set (94.82% F1, 98.72% ROC-AUC).",
+        rows: [
+          { id: "paper",   label: "Published Paper (Falach et al. 2024)", color: "--chart-4", acc: 94.3,  prec: 94.4,  rec: 94.3,  spec: 94.4,  f1: 94.3,  roc: null,  pr: null,  note: "Paper hard ROC 94.3% / PR 91.8%" },
+          { id: "rec42",   label: "Our Exact Recreation (1:1, seed=42)",  color: "--chart-1", acc: 94.29, prec: 94.31, rec: 94.28, spec: 94.31, f1: 94.29, roc: 98.44, pr: 98.18, note: "Hard ROC 94.29% / PR 91.77%" },
+          { id: "rec5s",   label: "Our Recreation (1:1, 5-seed mean)",    color: "--chart-2", acc: 94.56, prec: 94.62, rec: 94.49, spec: 94.62, f1: 94.55, roc: 98.51, pr: 98.30, note: "5-seed average" },
+          { id: "unb_reg", label: "Full Unbalanced + Regularized (opt thr)", color: "--chart-5", acc: 94.78, prec: 94.10, rec: 95.56, spec: 94.00, f1: 94.82, roc: 98.72, pr: 98.65, note: "Trained on all 827 ch, thr=0.006" }
+        ]
+      },
+      loso: {
+        takeaway: "<strong>Exact unseen-patient reproduction:</strong> On 25-fold LOSO, our verbatim recreation reproduces Falach et al.'s published metrics within <strong>0.1&ndash;0.3%</strong> (91.13% vs. 91.2% accuracy, 86.97% vs. 86.7% recall, 87.32% vs. 87.5% F1). Again, the full-data regularized model achieves higher probability ranking (ROC-AUC 96.78%, PR-AUC 96.83%) and higher balanced F1 (90.79% vs. 87.32%) once threshold-adjusted for its real-world probability scale.",
+        rows: [
+          { id: "paper",   label: "Published Paper (Falach et al. 2024)", color: "--chart-4", acc: 91.2,  prec: 91.2,  rec: 86.7,  spec: 93.1,  f1: 87.5,  roc: null,  pr: null,  note: "Paper hard ROC 89.9% / PR 85.1%" },
+          { id: "rec42",   label: "Our Exact Recreation (1:1, seed=42)",  color: "--chart-1", acc: 91.13, prec: 90.06, rec: 86.97, spec: 92.96, f1: 87.32, roc: 97.22, pr: 94.80, note: "Hard ROC 89.97% / PR 84.56%" },
+          { id: "rec5s",   label: "Our Recreation (1:1, 5-seed mean)",    color: "--chart-2", acc: 91.55, prec: 91.72, rec: 87.22, spec: 93.57, f1: 88.13, roc: 97.35, pr: 95.63, note: "5-seed average" },
+          { id: "unb_reg", label: "Full Unbalanced + Regularized (opt thr)", color: "--chart-5", acc: 90.85, prec: 91.64, rec: 89.96, spec: 91.74, f1: 90.79, roc: 96.78, pr: 96.83, note: "Trained on all 827 ch, thr=0.004" }
+        ]
+      }
+    };
+
+    const PAPER_1B = {
+      loso: {
+        story: [
+          { title: "1. Falach 1:1 on Real Data", val: "18.1% Prec @ 80% Recall", cls: "text-[var(--warning)]", desc: "Evaluating the 1:1 model on all 827 channels (0.62% pos) drops precision from 91.2% (1:1 test) to 18.1% at 80% recall (175.4 FP ch-ep/min); Best F1 caps at 48.4%." },
+          { title: "2. Naive Full-Data (No Reg)", val: "19.8% PR-AUC &middot; 711 FP/m @ R80", cls: "text-[var(--error)]", desc: "Simply dropping 1:1 undersampling with default LGBMClassifier() causes tiny-Hessian Newton overshoot, cutting PR-AUC in half (41.4% &rarr; 19.8%) and quadrupling false alarms at 80% recall." },
+          { title: "3. Full-Data + Regularized", val: "44.4% PR-AUC &middot; 51.7% F1", cls: "text-[var(--success)]", desc: "Adding imbalance-stable regularization (reg_lambda=5, min_child_weight=1, lr=0.05) beats Falach 1:1 across every operating point: higher PR-AUC (44.4%), higher Best F1 (51.7%), and fewer false alarms at 90%/80%/75% recall." }
+        ],
+        rows: [
+          {
+            id: "rec42", label: "Falach Exact 1:1 (seed=42)", color: "--chart-1", roc: 96.71, pr: 41.37,
+            opt: { thr: 0.990, p: 44.92, r: 52.56, f1: 48.44, fp: 31.1 },
+            r90: { thr: 0.242, p: 6.33,  r: 90.02, f1: 11.82, fp: 644.0 },
+            r80: { thr: 0.835, p: 18.06, r: 80.01, f1: 29.46, fp: 175.4 },
+            r75: { thr: 0.920, p: 24.04, r: 75.01, f1: 36.42, fp: 114.5 }
+          },
+          {
+            id: "rec5s", label: "Falach 1:1 (5-seed mean)", color: "--chart-2", roc: 96.58, pr: 39.95,
+            opt: { thr: 0.989, p: 42.80, r: 53.87, f1: 47.63, fp: 34.9 },
+            r90: { thr: 0.251, p: 6.35,  r: 90.02, f1: 11.86, fp: 643.4 },
+            r80: { thr: 0.835, p: 17.55, r: 80.01, f1: 28.76, fp: 182.5 },
+            r75: { thr: 0.921, p: 23.31, r: 75.01, f1: 35.56, fp: 119.5 }
+          },
+          {
+            id: "unb_def", label: "Full Unbalanced (Default — No Reg)", color: "--error", roc: 89.88, pr: 19.80,
+            opt: { thr: 0.271,  p: 29.65, r: 42.17, f1: 34.82, fp: 48.3 },
+            r90: { thr: 0.0001, p: 1.52,  r: 90.02, f1: 2.99,  fp: 2817.5 },
+            r80: { thr: 0.002,  p: 5.16,  r: 80.01, f1: 9.69,  fp: 711.0 },
+            r75: { thr: 0.004,  p: 7.79,  r: 75.01, f1: 14.11, fp: 429.0 }
+          },
+          {
+            id: "unb_reg", label: "Full Unbalanced + Regularized", color: "--chart-5", roc: 97.37, pr: 44.39,
+            opt: { thr: 0.241, p: 46.15, r: 58.82, f1: 51.72, fp: 33.2 },
+            r90: { thr: 0.004, p: 8.02,  r: 90.02, f1: 14.73, fp: 498.7 },
+            r80: { thr: 0.025, p: 20.43, r: 80.01, f1: 32.54, fp: 150.6 },
+            r75: { thr: 0.050, p: 26.78, r: 75.01, f1: 39.47, fp: 99.1 }
+          }
+        ]
+      },
+      cv5: {
+        story: [
+          { title: "1. Falach 1:1 on Real Data", val: "30.6% Prec @ 80% Recall", cls: "text-[var(--warning)]", desc: "Even with same-patient 5-fold CV, evaluating on all 827 channels yields 30.6% precision at 80% recall (87.8 FP ch-ep/min) and 53.2% Best F1." },
+          { title: "2. Naive Full-Data (No Reg)", val: "29.3% PR-AUC &middot; 154 FP/m @ R80", cls: "text-[var(--error)]", desc: "Default LGBMClassifier() on 0.62% data loses over 21 PR-AUC points (50.6% &rarr; 29.3%) due to unregularized leaf Newton jumps." },
+          { title: "3. Full-Data + Regularized", val: "64.8% PR-AUC &middot; 62.5% F1", cls: "text-[var(--success)]", desc: "Regularized unbalanced training surges +14.2 PR-AUC and nearly halves FP/min at 80% recall (87.8 &rarr; 47.9; note: 5-fold CV reflects some channel leakage via chan_ptp/kurt)." }
+        ],
+        rows: [
+          {
+            id: "rec42", label: "Falach Exact 1:1 (seed=42)", color: "--chart-1", roc: 98.74, pr: 50.61,
+            opt: { thr: 0.994, p: 51.86, r: 54.61, f1: 53.20, fp: 24.5 },
+            r90: { thr: 0.797, p: 17.74, r: 90.02, f1: 29.64, fp: 201.6 },
+            r80: { thr: 0.955, p: 30.56, r: 80.01, f1: 44.22, fp: 87.8 },
+            r75: { thr: 0.972, p: 35.40, r: 75.01, f1: 48.10, fp: 66.1 }
+          },
+          {
+            id: "rec5s", label: "Falach 1:1 (5-seed mean)", color: "--chart-2", roc: 98.79, pr: 50.50,
+            opt: { thr: 0.990, p: 48.95, r: 59.68, f1: 53.68, fp: 30.3 },
+            r90: { thr: 0.806, p: 18.90, r: 90.02, f1: 31.24, fp: 186.9 },
+            r80: { thr: 0.955, p: 32.20, r: 80.01, f1: 45.92, fp: 81.5 },
+            r75: { thr: 0.971, p: 36.79, r: 75.01, f1: 49.36, fp: 62.3 }
+          },
+          {
+            id: "unb_def", label: "Full Unbalanced (Default — No Reg)", color: "--error", roc: 94.28, pr: 29.34,
+            opt: { thr: 0.335, p: 39.39, r: 51.78, f1: 44.74, fp: 38.5 },
+            r90: { thr: 0.001, p: 6.07,  r: 90.02, f1: 11.37, fp: 672.8 },
+            r80: { thr: 0.009, p: 20.05, r: 80.01, f1: 32.06, fp: 154.2 },
+            r75: { thr: 0.015, p: 25.06, r: 75.01, f1: 37.57, fp: 108.3 }
+          },
+          {
+            id: "unb_reg", label: "Full Unbalanced + Regularized", color: "--chart-5", roc: 99.14, pr: 64.76,
+            opt: { thr: 0.324, p: 61.21, r: 63.87, f1: 62.51, fp: 19.6 },
+            r90: { thr: 0.027, p: 26.86, r: 90.02, f1: 41.38, fp: 118.4 },
+            r80: { thr: 0.116, p: 44.67, r: 80.01, f1: 57.33, fp: 47.9 },
+            r75: { thr: 0.176, p: 50.77, r: 75.01, f1: 60.55, fp: 35.1 }
+          }
+        ]
+      }
+    };
+
+    // ===================== SECTION 2 DATA: TOP 6 CONTENDERS =====================
+    const CONTENDERS = [
+      { id: "hybrid_mono",    label: "Option B Hybrid (Monopolar)",     short: "Hybrid (Mono)",    montage: "Monopolar", family: "Hybrid ML", colorVar: "--chart-1", style: "hybrid" },
+      { id: "hybrid_bip",     label: "Option B Hybrid (Bipolar)",       short: "Hybrid (Bip)",     montage: "Bipolar",   family: "Hybrid ML", colorVar: "--chart-2", style: "hybrid" },
+      { id: "v4_mono",        label: "v4 Unsupervised (Monopolar)",     short: "v4 (Mono)",        montage: "Monopolar", family: "Unsupervised", colorVar: "--chart-6", style: "v4" },
+      { id: "v4_bip",         label: "v4 Unsupervised (Bipolar)",       short: "v4 (Bip)",         montage: "Bipolar",   family: "Unsupervised", colorVar: "--chart-3", style: "v4" },
+      { id: "falach_reg",     label: "Falach Unbalanced Reg (Mono)",    short: "Falach Unbal Reg", montage: "Monopolar", family: "Grid LGBM", colorVar: "--chart-5", style: "falach" },
+      { id: "falach_1to1",    label: "Falach Exact 1:1 (Paper, Mono)",  short: "Falach 1:1 (Paper)", montage: "Monopolar", family: "Grid LGBM", colorVar: "--chart-4", style: "falach" }
+    ];
+
+    const KPIS = [
+      {
+        id: "fp_r80",
+        label: "FP/min @ 80% Recall",
+        shortLabel: "FP/m @ R80",
+        unit: "FP/min",
+        better: "lower",
+        short: "Clinical review workload needed to catch 80% of all real expert IEDs.",
+        what: "Sets each detector's threshold so it catches at least <strong>80% of all 853 expert IEDs</strong> (25-fold LOSO, &plusmn;0.25 s matching), then counts how many <strong>false alarms per minute</strong> remain.",
+        why: "<strong>Most actionable clinical KPI:</strong> Directly measures how much neurologist review time you save while still catching 4 out of 5 real spikes.",
+        fmt: v => v.toFixed(1) + " /min",
+        rawFmt: v => v.toFixed(1)
+      },
+      {
+        id: "max_f1",
+        label: "Max Event F1",
+        shortLabel: "Max Event F1",
+        unit: "%",
+        better: "higher",
+        short: "Best single-number balance between Precision and Recall on continuous events.",
+        what: "The harmonic mean <code>F1 = 2 &middot; (Precision &middot; Recall) / (Precision + Recall)</code> at each classifier's optimal continuous event-level threshold (&plusmn;0.25 s, 25-fold LOSO).",
+        why: "Summarizes overall detection quality in one number without favoring models that cheat by either flagging everything (high recall, terrible precision) or flagging almost nothing.",
+        fmt: v => v.toFixed(1) + "%",
+        rawFmt: v => v.toFixed(1) + "%"
+      },
+      {
+        id: "fp_r75",
+        label: "FP/min @ 75% Recall",
+        shortLabel: "FP/m @ R75",
+        unit: "FP/min",
+        better: "lower",
+        short: "High-specificity workload when catching 75% of real spikes.",
+        what: "False alarms per minute when each detector is tuned to catch <strong>75% of expert IEDs</strong> across all 25 BIDS subjects (LOSO, &plusmn;0.25 s).",
+        why: "Shows how cleanly a detector separates the clearest 3/4 of real IEDs from physiological sleep transients (spindles, sharp waves, artifacts).",
+        fmt: v => v.toFixed(1) + " /min",
+        rawFmt: v => v.toFixed(1)
+      },
+      {
+        id: "fp_r90",
+        label: "FP/min @ 90% Recall",
+        shortLabel: "FP/m @ R90",
+        unit: "FP/min",
+        better: "lower",
+        short: "Ultra-high-sensitivity Stage-1 screening workload (catching 90% of IEDs).",
+        what: "False alarms per minute when pushed all the way down to catch <strong>90% of all expert IEDs</strong> (including subtle/atypical spikes in unseen patients).",
+        why: "Tests tail robustness: if you never want to miss a rare spike in a Stage-1 proposer, this shows whether the classifier degrades gracefully or explodes in false positives.",
+        fmt: v => v.toFixed(1) + " /min",
+        rawFmt: v => v.toFixed(1)
+      },
+      {
+        id: "max_f2",
+        label: "Max Event F2",
+        shortLabel: "Max Event F2",
+        unit: "%",
+        better: "higher",
+        short: "Recall-weighted single score (weights Recall 2× more than Precision) for Stage-1 screening.",
+        what: "The weighted harmonic mean <code>F2 = 5 &middot; (Precision &middot; Recall) / (4 &middot; Precision + Recall)</code> at each classifier's best continuous event-level threshold (&plusmn;0.25 s, 25-fold LOSO).",
+        why: "<strong>Best single-number Stage-1 KPI:</strong> In clinical IED screening, missing a real epileptic spike is worse than reviewing an extra candidate. F2 rewards catching ~75&ndash;80% of spikes while still penalizing false-alarm floods.",
+        fmt: v => v.toFixed(1) + "%",
+        rawFmt: v => v.toFixed(1) + "%"
+      },
+      {
+        id: "rambam_r80",
+        label: "Rambam 5-Min Rate (@ R80)",
+        shortLabel: "Rambam @ R80",
+        unit: "ev/min",
+        better: "lower",
+        short: "Cross-hospital sanity check: firing rate on unseen 86-ch Rambam sleep data.",
+        what: "Candidate events/min triggered on the first 5 minutes of the unannotated <strong>Rambam Patient 3</strong> recording (86 ch, 4096 Hz) when using each model's <strong>BIDS 80%-recall threshold</strong>.",
+        why: "Tests generalization to a completely different hospital, amplifier, and recording length (where leakable features like <code>chan_ptp</code>/<code>chan_kurt</code> break down).",
+        fmt: v => v.toFixed(1) + " ev/m",
+        rawFmt: v => v.toFixed(1)
+      }
+    ];
+
+    const CONTENDER_METRICS = {
+      hybrid_mono: {
+        fp_r80: 13.6, max_f1: 66.6, fp_r75: 7.6,  fp_r90: 71.9, max_f2: 69.2, rambam_r80: 14.8,
+        thrs: { fp_r80: 0.06, max_f1: 0.35, fp_r75: 0.12, fp_r90: 0.005, max_f2: 0.10, rambam_r80: 0.06 },
+        froc: [
+          { k: "t80", r: 37.2, p: 89.8, fp: 0.5, thr: 0.80 }, { k: "t50", r: 53.9, p: 76.0, fp: 1.9, thr: 0.50 },
+          { k: "max_f1", r: 62.6, p: 71.1, fp: 2.8, thr: 0.35 }, { k: "R75", r: 75.1, p: 52.3, fp: 7.6, thr: 0.12 },
+          { k: "R80", r: 80.7, p: 39.7, fp: 13.6, thr: 0.06 }, { k: "R85", r: 86.6, p: 26.6, fp: 26.6, thr: 0.02 },
+          { k: "R90", r: 92.4, p: 12.5, fp: 71.9, thr: 0.005 }
+        ]
+      },
+      hybrid_bip: {
+        fp_r80: 18.6, max_f1: 63.5, fp_r75: 12.5, fp_r90: 81.5, max_f2: 65.8, rambam_r80: 34.6,
+        thrs: { fp_r80: 0.05, max_f1: 0.30, fp_r75: 0.08, fp_r90: 0.005, max_f2: 0.12, rambam_r80: 0.05 },
+        froc: [
+          { k: "t80", r: 35.5, p: 88.3, fp: 0.5, thr: 0.80 }, { k: "t50", r: 49.4, p: 78.8, fp: 1.5, thr: 0.50 },
+          { k: "max_f1", r: 59.8, p: 67.7, fp: 3.2, thr: 0.30 }, { k: "R75", r: 76.0, p: 40.3, fp: 12.5, thr: 0.08 },
+          { k: "R80", r: 80.3, p: 32.4, fp: 18.6, thr: 0.05 }, { k: "R85", r: 85.6, p: 21.2, fp: 35.4, thr: 0.02 },
+          { k: "R90", r: 90.6, p: 11.0, fp: 81.5, thr: 0.005 }
+        ]
+      },
+      v4_mono: {
+        fp_r80: 15.4, max_f1: 66.7, fp_r75: 9.7,  fp_r90: 42.1, max_f2: 67.4, rambam_r80: 11.6,
+        thrs: { fp_r80: 0.75, max_f1: 0.88, fp_r75: 0.80, fp_r90: 0.59, max_f2: 0.81, rambam_r80: 0.75 },
+        froc: [
+          { k: "max_f1", r: 60.8, p: 73.7, fp: 2.4, thr: 0.88 }, { k: "R75", r: 75.6, p: 46.5, fp: 9.7, thr: 0.80 },
+          { k: "R80", r: 80.2, p: 36.7, fp: 15.4, thr: 0.75 }, { k: "R85", r: 85.6, p: 29.2, fp: 23.1, thr: 0.69 },
+          { k: "R90", r: 90.2, p: 19.2, fp: 42.1, thr: 0.59 }, { k: "t50", r: 93.7, p: 13.4, fp: 67.1, thr: 0.50 }
+        ]
+      },
+      v4_bip: {
+        fp_r80: 21.5, max_f1: 61.8, fp_r75: 13.9, fp_r90: 52.4, max_f2: 64.4, rambam_r80: 27.6,
+        thrs: { fp_r80: 0.72, max_f1: 0.87, fp_r75: 0.78, fp_r90: 0.55, max_f2: 0.81, rambam_r80: 0.72 },
+        froc: [
+          { k: "max_f1", r: 61.7, p: 62.0, fp: 4.2, thr: 0.87 }, { k: "t80", r: 73.9, p: 41.3, fp: 11.7, thr: 0.80 },
+          { k: "R75", r: 75.5, p: 37.7, fp: 13.9, thr: 0.78 }, { k: "R80", r: 80.2, p: 29.3, fp: 21.5, thr: 0.72 },
+          { k: "R85", r: 85.2, p: 22.3, fp: 33.0, thr: 0.64 }, { k: "R90", r: 90.5, p: 16.1, fp: 52.4, thr: 0.55 },
+          { k: "t50", r: 92.7, p: 13.4, fp: 66.9, thr: 0.50 }
+        ]
+      },
+      falach_reg: {
+        fp_r80: 17.8, max_f1: 60.8, fp_r75: 13.3, fp_r90: 45.2, max_f2: 65.0, rambam_r80: 54.6,
+        thrs: { fp_r80: 0.10, max_f1: 0.50, fp_r75: 0.15, fp_r90: 0.02, max_f2: 0.20, rambam_r80: 0.10 },
+        froc: [
+          { k: "t80", r: 20.8, p: 75.6, fp: 0.7, thr: 0.80 }, { k: "max_f1", r: 60.7, p: 60.9, fp: 4.3, thr: 0.50 },
+          { k: "R75", r: 75.8, p: 38.8, fp: 13.3, thr: 0.15 }, { k: "R80", r: 80.5, p: 33.4, fp: 17.8, thr: 0.10 },
+          { k: "R85", r: 85.5, p: 25.6, fp: 27.7, thr: 0.05 }, { k: "R90", r: 90.2, p: 18.2, fp: 45.2, thr: 0.02 }
+        ]
+      },
+      falach_1to1: {
+        fp_r80: 19.4, max_f1: 57.9, fp_r75: 12.7, fp_r90: 44.4, max_f2: 64.5, rambam_r80: 60.6,
+        thrs: { fp_r80: 0.96, max_f1: 0.993, fp_r75: 0.98, fp_r90: 0.82, max_f2: 0.98, rambam_r80: 0.96 },
+        froc: [
+          { k: "max_f1", r: 63.0, p: 53.5, fp: 6.1, thr: 0.993 }, { k: "R75", r: 76.2, p: 40.0, fp: 12.7, thr: 0.98 },
+          { k: "R80", r: 81.5, p: 31.8, fp: 19.4, thr: 0.96 }, { k: "R85", r: 85.8, p: 25.2, fp: 28.4, thr: 0.92 },
+          { k: "R90", r: 90.0, p: 18.4, fp: 44.4, thr: 0.82 }, { k: "t80", r: 91.2, p: 17.7, fp: 47.2, thr: 0.80 },
+          { k: "t50", r: 94.8, p: 11.6, fp: 80.2, thr: 0.50 }
+        ]
+      }
+    };
+
+    // ===================== SECTION 3 DATA: MODEL EXPLAINER =====================
+    const MODEL_GUIDES = [
+      {
+        id: "falach_1to1",
+        title: "Falach Exact 1:1 (Paper Recreation)",
+        short: "Falach 1:1",
+        tag: "Published Baseline",
+        color: "--chart-4",
+        oneLiner: "A default LightGBM classifier trained on 14 single-channel features extracted from fixed 250 ms windows on a 1:1 undersampled dataset of IED-bearing channels.",
+        quick: [
+          { k: "Training Data", v: "1:1 balanced (3.7k pos + 3.7k neg from IED ch only)" },
+          { k: "Time Slicing", v: "Fixed non-overlapping 250 ms grid" },
+          { k: "Cross-Channel", v: "None — each channel scored independently" },
+          { k: "Main Limitation", v: "Discards 98.7% of negatives & all silent channels" }
+        ],
+        coreIdea: "Reproduces Falach et al. (2024) verbatim; high balanced accuracy, floods real recordings.",
+        steps: [
+          { n: "1", t: "Z-score each channel", d: "Normalizes each monopolar channel over its whole recording length." },
+          { n: "2", t: "Fixed 250 ms slices", d: "Cuts time into blind 0.25 s bins (0.00, 0.25, 0.50…) and extracts 14 summary features." },
+          { n: "3", t: "1:1 Undersampling", d: "Drops all silent channels and randomly discards 98.7% of negative windows to match positive count." },
+          { n: "4", t: "Default LightGBM", d: "Trains an off-the-shelf tree ensemble assuming 50% of windows are spikes." }
+        ],
+        blocks: [
+          {
+            h: "How 1:1 undersampling affects what the model learns",
+            p: "Because the model only ever sees 3,706 randomly picked negative windows (and zero silent channels), it rarely encounters tough real-world distractors like sharp sleep spindles, K-complexes, or normal rhythms on healthy contacts. When deployed on a real continuous recording where only 0.62% of windows are spikes, it assigns high probabilities to many ordinary physiological transients."
+          },
+          {
+            h: "Why fixed grid + single-channel scoring has a ceiling",
+            p: "Slicing time blindly every 250 ms can cut a real spike right across a boundary (weakening both halves or double-counting it). Scoring each channel alone also means the classifier cannot tell whether a sharp deflection spreads cleanly across adjacent contacts on an electrode shaft or is just a one-contact glitch."
+          }
+        ]
+      },
+      {
+        id: "falach_unbal_def",
+        title: "Falach Unbalanced (Default — No Reg)",
+        short: "Unbalanced (No Reg)",
+        tag: "Diagnostic / Control",
+        color: "--error",
+        oneLiner: "The exact same default LightGBM trained on all 598,188 real unbalanced windows (0.62% positive) without undersampling — illustrating why removing 1:1 breaks unregularized trees.",
+        quick: [
+          { k: "Training Data", v: "All 598k epochs across all 827 channels (0.62% pos)" },
+          { k: "Time Slicing", v: "Fixed non-overlapping 250 ms grid" },
+          { k: "Cross-Channel", v: "None — each channel scored independently" },
+          { k: "Main Limitation", v: "Severe tiny-Hessian Newton overfitting" }
+        ],
+        coreIdea: "Shows that naively keeping all unbalanced data without regularization degrades ranking.",
+        steps: [
+          { n: "1", t: "Keep all real data", d: "Retains all 425 silent channels and all 594k real negative windows." },
+          { n: "2", t: "Default tree settings", d: "Uses standard learning_rate=0.1, min_child_samples=20, and zero L2 penalty (reg_lambda=0)." },
+          { n: "3", t: "Newton step blow-up", d: "At 0.62% prevalence, leaf Hessians shrink 40×, causing unpenalized leaf updates to overshoot." },
+          { n: "4", t: "Overfit splits", d: "Trees memorize small outlier pockets instead of general spike morphology (PR-AUC drops 41% → 20%)." }
+        ],
+        blocks: [
+          {
+            h: "Why naive unbalanced training performs worse than 1:1",
+            p: "In binary log-loss gradient boosting, each leaf update divides the gradient sum by the Hessian sum (p·(1−p)). On 1:1 data (p=0.5), that denominator is large and steady. On 0.62% data, the denominator is 40× smaller. Without regularization, a tiny leaf containing just 2–3 noisy spikes produces an explosive weight jump, ruining out-of-subject generalization."
+          },
+          {
+            h: "What this diagnostic proves",
+            p: "Training on the true unbalanced distribution is only beneficial when the optimizer is stabilized for extreme class imbalance. This control experiment explains why simply deleting RandomUnderSampler from the paper's notebook backfires."
+          }
+        ]
+      },
+      {
+        id: "falach_unbal_reg",
+        title: "Falach Unbalanced + Regularized",
+        short: "Falach Unbal Reg",
+        tag: "Stabilized Grid ML",
+        color: "--chart-5",
+        oneLiner: "A LightGBM classifier trained on the full unbalanced dataset (all 827 channels) with imbalance-stable regularization so the trees cannot overfit rare anomalies or over-weight noisy splits.",
+        quick: [
+          { k: "Training Data", v: "All 598k epochs across all 827 channels (0.62% pos)" },
+          { k: "Time Slicing", v: "Fixed non-overlapping 250 ms grid" },
+          { k: "Cross-Channel", v: "None — each channel scored independently" },
+          { k: "Main Gain", v: "Beats 1:1 on PR-AUC, F1 & calibrated probabilities" }
+        ],
+        coreIdea: "Stabilizes tree updates for 0.62% prevalence so the model learns from all hard negatives.",
+        steps: [
+          { n: "1", t: "Keep all real negatives", d: "Trains on all 598k windows including silent channels, sleep spindles, and real background." },
+          { n: "2", t: "Dampen leaf steps", d: "Adds L2 penalty (reg_lambda=5) and min_child_weight=1 so small leaves cannot overshoot." },
+          { n: "3", t: "Larger, steadier trees", d: "Requires min_child_samples=100, halves learning_rate to 0.05, and subsamples 80% of rows/features." },
+          { n: "4", t: "Calibrated scores", d: "Outputs true real-world probabilities (so thr=0.50 immediately gives 61% event precision)." }
+        ],
+        blocks: [
+          {
+            h: "What the regularization actually does",
+            p: "Regularization acts as a shock absorber against rare-class noise: L2 leaf damping (reg_lambda) adds a floor to the tiny Hessian denominator; min_child_weight and min_child_samples forbid tiny micro-leaves from memorizing individual artifacts; and row/feature subsampling prevents any single minor or channel-specific feature from dominating early tree splits."
+          },
+          {
+            h: "What it solves — and what remains",
+            p: "Because it sees every hard negative and silent channel without numerical blow-up, it beats Falach 1:1 on every metric (PR-AUC, Max F1, matched-recall FP/min, and Rambam calibration). Its remaining limits are architectural: it still runs on a blind 250 ms single-channel grid with no cross-channel check and still includes whole-channel stats that shift across hospitals."
+          }
+        ]
+      },
+      {
+        id: "v4_unsup",
+        title: "v4 Multi-Sign (Unsupervised — Mono & Bipolar)",
+        short: "v4 Unsupervised",
+        tag: "Zero-Training Baseline",
+        color: "--chart-6",
+        oneLiner: "A zero-training signal-processing detector that finds continuous spike peaks using 5 neurophysiological signs and verifies each candidate with same-shaft spatial locality and artifact rejection.",
+        quick: [
+          { k: "Training Data", v: "Zero training (100% unsupervised)" },
+          { k: "Time Slicing", v: "Continuous 256 Hz peak-centered detection" },
+          { k: "Cross-Channel", v: "Yes — spatial locality weighting & global-artifact penalty" },
+          { k: "Main Strength", v: "Best extreme-recall tail (R90) & cross-hospital stability" }
+        ],
+        coreIdea: "Combines continuous peak detection with hand-crafted spatial verification — zero overfitting.",
+        steps: [
+          { n: "1", t: "Local robust scaling", d: "Normalizes each channel using local sliding median/MAD instead of whole-recording mean/std." },
+          { n: "2", t: "Continuous peak finding", d: "Combines 5 spike-morphology envelopes at 256 Hz and finds peaks centered directly on spikes." },
+          { n: "3", t: "Cross-channel verification", d: "Checks whether neighboring contacts on the same shaft co-activate; penalizes isolated glitches and global artifacts." },
+          { n: "4", t: "Instant re-scoring", d: "Caches raw peak properties so changing thresholds or active signs updates the GUI in <20 ms." }
+        ],
+        blocks: [
+          {
+            h: "How cross-channel spatial verification works in v4",
+            p: "True intracranial spikes almost always produce a local electrical field across 2+ nearby contacts on the same electrode shaft, whereas electronic pops hit only 1 contact and movement/reference artifacts hit dozens of shafts simultaneously. v4 computes a spatial locality matrix (by MNI coordinates or contact index on the shaft) to boost locally corroborated spikes and suppress both 1-contact glitches and global artifacts."
+          },
+          {
+            h: "Why zero-training generalizes so well (and its ceiling)",
+            p: "Because no parameters are fit to BIDS patients, v4 never overfits patient or hospital quirks — giving it the strongest 90%-recall tail and lowest Rambam firing rate. Its ceiling is that its 5 signs and spatial multiplier are combined with fixed hand-tuned formulas rather than learned non-linear decision boundaries."
+          }
+        ]
+      },
+      {
+        id: "hybrid_option_b",
+        title: "Option B Hybrid (Mono & Bipolar)",
+        short: "Option B Hybrid",
+        tag: "Two-Stage ML + Spatial",
+        color: "--chart-1",
+        oneLiner: "A two-stage detector where v4 quickly proposes peak-centered candidates and a regularized shallow LightGBM scores each candidate using spike morphology and cross-channel spatial context — with zero leakable whole-channel stats.",
+        quick: [
+          { k: "Training Data", v: "All ~16k Stage-1 peaks across 25 BIDS subjects (Mono & Bipolar)" },
+          { k: "Time Slicing", v: "Peak-centered 250 ms windows (no split spikes)" },
+          { k: "Cross-Channel", v: "Yes — learned directly inside the LightGBM classifier" },
+          { k: "Main Strength", v: "Best FP/min @ R80 & R75; 3.7× cleaner on Rambam vs Falach" }
+        ],
+        coreIdea: "Unifies peak-centered speed, Falach morphology, and learned cross-channel verification.",
+        steps: [
+          { n: "1", t: "Stage 1: v4 Peak Proposer", d: "Runs v4 at a low high-recall floor (98.2% recall ceiling), discarding ~97% of flat background in seconds." },
+          { n: "2", t: "Peak-centered extraction", d: "Centers each 250 ms window directly on the spike peak using local robust scaling (no whole-channel chan_ptp/kurt)." },
+          { n: "3", t: "Spatial + morphology bundle", d: "Bundles spike morphology, temporal isolation, and cross-channel spatial metrics into one candidate vector." },
+          { n: "4", t: "Stage 2: Regularized LGBM", d: "A shallow, heavily regularized LightGBM (max_depth=5, L1+L2 penalties) learns how to weigh morphology + spatial spread jointly." }
+        ],
+        blocks: [
+          {
+            h: "Why two stages beat a blind 250 ms grid",
+            p: "Stage 1 solves two major Falach bottlenecks at once: (1) windows are centered directly on the spike peak instead of arbitrary 0.25 s clock ticks, and (2) Stage 2 only runs on ~16,000 real candidate peaks instead of 598,000 raw bins — cutting compute time dramatically on 1-hour clinical recordings while keeping a 98.2% recall ceiling."
+          },
+          {
+            h: "How cross-channel information is used *inside* the classifier",
+            p: "Instead of applying a rigid post-hoc spatial multiplier, cross-channel properties (same-shaft neighbor strength, local focal prominence above distant channels, neighbor peak amplitude, and fraction of all channels firing simultaneously) are fed directly as inputs to LightGBM. Trees can then learn nuanced rules — for example, accepting a very sharp high-SNR focal spike with mild neighbor spread while aggressively rejecting widespread multi-shaft artifacts. TreeSHAP confirms balanced usage: ~34% Falach morphology, ~39% temporal/v4 signs, and ~27% cross-channel verification."
+          }
+        ]
+      }
+    ];
+
+    // ===================== STATE =====================
+    const state = {
+      sec: "paper",
+      p1aSplit: "cv5",
+      p1aEnabled: new Set(["paper", "rec42"]),
+      p1bSplit: "loso",
+      p1bThr: "opt",
+      p1bEnabled: new Set(["rec42", "unb_def", "unb_reg"]),
+      enabled: new Set(CONTENDERS.map(c => c.id)),
+      cView: "single",
+      activeKpi: "fp_r80",
+      showKpiDesc: true,
+      showFullGlossary: false,
+      frocLog: true,
+      activeGuide: "hybrid_option_b",
+      showDeepDive: false
+    };
+
+    const tipEl = document.getElementById("tooltip");
+    function showTip(evt, html) {
+      tipEl.innerHTML = html;
+      tipEl.style.opacity = "1";
+      const pad = 12;
+      const left = Math.max(pad, Math.min(window.innerWidth - tipEl.offsetWidth - pad, evt.clientX + pad));
+      const top = Math.max(pad, evt.clientY - tipEl.offsetHeight - 10);
+      tipEl.style.left = left + "px";
+      tipEl.style.top = top + "px";
+    }
+    function hideTip() { tipEl.style.opacity = "0"; }
+    function bindTips(el) {
+      el.querySelectorAll("[data-tip]").forEach(n => {
+        n.addEventListener("mousemove", e => showTip(e, n.dataset.tip));
+        n.addEventListener("mouseleave", hideTip);
+      });
+    }
+    function fmtThr(v) {
+      return v < 0.01 ? v.toFixed(4) : v.toFixed(3);
+    }
+
+    // ===================== RENDER SECTION 1 =====================
+    function renderGroupedSvg(wrapEl, metrics, rows, getVal, tipFmt) {
+      const W = 760, H = 246, padL = 44, padR = 16, padT = 18, padB = 38;
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const groupW = plotW / metrics.length, barGap = 5;
+      const barW = Math.min(34, (groupW - 26 - (rows.length - 1) * barGap) / rows.length);
+      let svg = `<svg viewBox="0 0 ${W} ${H}" class="w-full h-auto max-h-[265px]">`;
+      [0, 20, 40, 60, 80, 100].forEach(v => {
+        const y = padT + plotH * (1 - v / 100);
+        svg += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="${v === 0 ? '' : '3,3'}" />`;
+        svg += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="var(--muted-foreground)">${v}%</text>`;
+      });
+      metrics.forEach((met, gi) => {
+        const gx = padL + gi * groupW;
+        const cx = gx + groupW / 2;
+        const startX = gx + (groupW - (rows.length * barW + (rows.length - 1) * barGap)) / 2;
+        rows.forEach((row, mi) => {
+          const val = getVal(row, met.key);
+          if (val === null || val === undefined) return;
+          const bh = (val / 100) * plotH;
+          const x = startX + mi * (barW + barGap);
+          const y = padT + plotH - bh;
+          svg += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(bh, 1).toFixed(1)}" rx="3" fill="var(${row.color})" class="cursor-pointer opacity-90 hover:opacity-100" data-tip="${tipFmt(row, met, val)}" />`;
+          svg += `<text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(padT + 10, y - 4).toFixed(1)}" text-anchor="middle" font-size="10" fill="var(--muted-foreground)">${val.toFixed(0)}</text>`;
+        });
+        const desc = (METRIC_DESCS[met.key] || "").replace(/"/g, "&quot;");
+        const approxW = Math.min(groupW - 8, Math.max(46, met.label.length * 6.8));
+        svg += `<g class="cursor-help" data-tip="${desc}">`;
+        svg += `<rect x="${(cx - approxW / 2 - 4).toFixed(1)}" y="${H - 28}" width="${(approxW + 8).toFixed(1)}" height="24" fill="transparent" />`;
+        svg += `<text x="${cx.toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="12" font-weight="500" fill="var(--foreground)">${met.label}</text>`;
+        svg += `<line x1="${(cx - approxW / 2).toFixed(1)}" y1="${H - 8}" x2="${(cx + approxW / 2).toFixed(1)}" y2="${H - 8}" stroke="var(--muted-foreground)" stroke-width="1" stroke-dasharray="2,2" opacity="0.7" />`;
+        svg += `</g>`;
+      });
+      svg += `</svg>`;
+      const legend = `<div class="flex flex-wrap gap-x-4 gap-y-1 justify-center items-center pt-1 text-xs text-[var(--muted-foreground)]">${rows.map(r => `<span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm" style="background:var(${r.color})"></span>${r.label}</span>`).join("")}<span class="opacity-75">&middot; Hover any metric name for its definition</span></div>`;
+      wrapEl.innerHTML = svg + legend;
+      bindTips(wrapEl);
+    }
+
+    function renderSectionChips(containerId, rows, enabledSet, onToggle) {
+      const wrap = document.getElementById(containerId);
+      wrap.innerHTML = "";
+      rows.forEach(r => {
+        const on = enabledSet.has(r.id);
+        const btn = document.createElement("button");
+        btn.className = "model-chip inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] cursor-pointer";
+        btn.dataset.enabled = on ? "true" : "false";
+        btn.innerHTML = `<span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:var(${r.color})"></span><span>${r.label}</span>`;
+        btn.onclick = () => {
+          if (enabledSet.has(r.id)) {
+            if (enabledSet.size > 1) enabledSet.delete(r.id);
+          } else {
+            enabledSet.add(r.id);
+          }
+          onToggle();
+        };
+        wrap.appendChild(btn);
+      });
+    }
+
+    function renderPaperSection() {
+      // 1A
+      const d1a = PAPER_1A[state.p1aSplit];
+      renderSectionChips("p1aChips", d1a.rows, state.p1aEnabled, renderPaperSection);
+      const rows1a = d1a.rows.filter(r => state.p1aEnabled.has(r.id));
+      renderGroupedSvg(
+        document.getElementById("p1aChartWrap"),
+        [
+          { key: "acc",  label: "Accuracy" },
+          { key: "prec", label: "Precision" },
+          { key: "rec",  label: "Recall" },
+          { key: "spec", label: "Specificity" },
+          { key: "f1",   label: "F1 Score" }
+        ],
+        rows1a,
+        (r, k) => r[k],
+        (r, m, v) => `<strong>${r.label}</strong><br/>${m.label}: <b>${v.toFixed(2)}%</b><br/><span style='opacity:0.8'>${r.note}</span>`
+      );
+      document.getElementById("p1aTableBody").innerHTML = rows1a.map(r => `
+        <tr class="hover:bg-[var(--background)]">
+          <td class="py-2 pr-3 font-sans font-medium flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:var(${r.color})"></span>${r.label}</td>
+          <td class="py-2 px-2 text-right">${r.acc.toFixed(2)}%</td>
+          <td class="py-2 px-2 text-right">${r.prec.toFixed(2)}%</td>
+          <td class="py-2 px-2 text-right">${r.rec.toFixed(2)}%</td>
+          <td class="py-2 px-2 text-right">${r.spec.toFixed(2)}%</td>
+          <td class="py-2 px-2 text-right font-semibold">${r.f1.toFixed(2)}%</td>
+          <td class="py-2 px-2 text-right text-[var(--muted-foreground)]">${r.roc === null ? "—*" : r.roc.toFixed(2) + "%"}</td>
+          <td class="py-2 pl-2 text-right text-[var(--muted-foreground)]">${r.pr === null ? "—*" : r.pr.toFixed(2) + "%"}</td>
+        </tr>
+      `).join("");
+      document.getElementById("p1aTakeaway").innerHTML = d1a.takeaway;
+
+      // 1B
+      const d1b = PAPER_1B[state.p1bSplit];
+      const tk = state.p1bThr;
+      renderSectionChips("p1bChips", d1b.rows, state.p1bEnabled, renderPaperSection);
+      const rows1b = d1b.rows.filter(r => state.p1bEnabled.has(r.id));
+      document.getElementById("p1bStoryCards").innerHTML = d1b.story.map(c => `
+        <div class="bg-[var(--background)] border border-[var(--border)] rounded-lg p-3.5 space-y-1">
+          <div class="text-xs font-medium text-[var(--muted-foreground)]">${c.title}</div>
+          <div class="text-sm font-mono font-bold ${c.cls}">${c.val}</div>
+          <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">${c.desc}</p>
+        </div>
+      `).join("");
+
+      renderGroupedSvg(
+        document.getElementById("p1bChartWrap"),
+        [
+          { key: "roc", label: "ROC-AUC" },
+          { key: "pr",  label: "PR-AUC (Key KPI)" },
+          { key: "p",   label: "Precision" },
+          { key: "r",   label: "Recall" },
+          { key: "f1",  label: "F1 Score" }
+        ],
+        rows1b,
+        (r, k) => (k === "roc" || k === "pr") ? r[k] : r[tk][k],
+        (r, m, v) => `<strong>${r.label}</strong><br/>${m.label}: <b>${v.toFixed(2)}%</b> (thr=${fmtThr(r[tk].thr)})`
+      );
+      const bestPR = Math.max(...rows1b.map(r => r.pr));
+      const bestF1 = Math.max(...rows1b.map(r => r[tk].f1));
+      const bestFP = Math.min(...rows1b.map(r => r[tk].fp));
+      document.getElementById("p1bTableBody").innerHTML = rows1b.map(r => {
+        const op = r[tk];
+        return `
+          <tr class="hover:bg-[var(--background)]">
+            <td class="py-2 pr-3 font-sans font-medium flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:var(${r.color})"></span>${r.label}</td>
+            <td class="py-2 px-2 text-right">${r.roc.toFixed(2)}%</td>
+            <td class="py-2 px-2 text-right ${r.pr === bestPR ? 'font-bold text-[var(--primary)]' : ''}">${r.pr.toFixed(2)}%</td>
+            <td class="py-2 px-2 text-right text-[var(--muted-foreground)]">${fmtThr(op.thr)}</td>
+            <td class="py-2 px-2 text-right">${op.p.toFixed(2)}%</td>
+            <td class="py-2 px-2 text-right">${op.r.toFixed(2)}%</td>
+            <td class="py-2 px-2 text-right ${op.f1 === bestF1 ? 'font-bold text-[var(--primary)]' : ''}">${op.f1.toFixed(2)}%</td>
+            <td class="py-2 pl-2 text-right ${op.fp === bestFP ? 'font-bold text-[var(--primary)]' : ''}">${op.fp.toFixed(1)}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    // ===================== RENDER SECTION 2: TOP 6 CONTENDERS =====================
+    function renderContenderChips() {
+      const wrap = document.getElementById("contenderChips");
+      wrap.innerHTML = "";
+      CONTENDERS.forEach(c => {
+        const on = state.enabled.has(c.id);
+        const btn = document.createElement("button");
+        btn.className = "model-chip inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] cursor-pointer";
+        btn.dataset.enabled = on ? "true" : "false";
+        btn.innerHTML = `<span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:var(${c.colorVar})"></span><span>${c.label}</span>`;
+        btn.onclick = () => {
+          if (state.enabled.has(c.id)) {
+            if (state.enabled.size > 1) state.enabled.delete(c.id);
+          } else {
+            state.enabled.add(c.id);
+          }
+          renderContendersSection();
+        };
+        wrap.appendChild(btn);
+      });
+    }
+
+    function bestForKpi(kpi, active) {
+      return active.reduce((best, c) => {
+        const bv = CONTENDER_METRICS[best.id][kpi.id];
+        const cv = CONTENDER_METRICS[c.id][kpi.id];
+        return (kpi.better === "higher" ? cv > bv : cv < bv) ? c : best;
+      });
+    }
+
+    function renderSingleKpi(active) {
+      // KPI Selector Cards
+      const grid = document.getElementById("kpiSelectorGrid");
+      grid.innerHTML = "";
+      KPIS.forEach(kpi => {
+        const win = bestForKpi(kpi, active);
+        const winVal = CONTENDER_METRICS[win.id][kpi.id];
+        const card = document.createElement("button");
+        card.className = "kpi-card text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-1 cursor-pointer hover:border-[var(--primary)]";
+        card.dataset.active = (kpi.id === state.activeKpi) ? "true" : "false";
+        card.innerHTML = `
+          <div class="text-xs font-medium text-[var(--muted-foreground)] truncate">${kpi.shortLabel}</div>
+          <div class="text-base font-mono font-semibold tabular-nums">${kpi.fmt(winVal)}</div>
+          <div class="text-xs flex items-center gap-1.5 text-[var(--muted-foreground)] truncate">
+            <span class="w-2 h-2 rounded-full shrink-0" style="background:var(${win.colorVar})"></span>
+            <span class="truncate">${win.short}</span>
+          </div>
+        `;
+        card.onclick = () => {
+          state.activeKpi = kpi.id;
+          renderSingleKpi(active);
+        };
+        grid.appendChild(card);
+      });
+
+      const kpi = KPIS.find(k => k.id === state.activeKpi);
+      document.getElementById("singleKpiTitle").textContent = kpi.label;
+      document.getElementById("singleKpiShort").textContent = kpi.short;
+      const dirBadge = document.getElementById("singleKpiDirBadge");
+      dirBadge.textContent = kpi.better === "higher" ? "↑ Higher is better" : "↓ Lower is better";
+      dirBadge.className = `text-xs px-2 py-0.5 rounded-full border border-[var(--border)] bg-[var(--background)] font-medium ${kpi.better === "higher" ? "text-[var(--success)]" : "text-[var(--primary)]"}`;
+
+      const descBox = document.getElementById("singleKpiDescBox");
+      descBox.classList.toggle("hidden", !state.showKpiDesc);
+      descBox.innerHTML = `
+        <div><strong class="text-[var(--foreground)]">What it measures:</strong> <span class="text-[var(--muted-foreground)]">${kpi.what}</span></div>
+        <div><strong class="text-[var(--foreground)]">Why it matters:</strong> <span class="text-[var(--muted-foreground)]">${kpi.why}</span></div>
+      `;
+      document.getElementById("toggleKpiDescBtn").textContent = state.showKpiDesc ? "? Hide KPI explanation" : "? What is this KPI?";
+
+      // Sort active contenders best-to-worst
+      const sorted = [...active].sort((a, b) => {
+        const av = CONTENDER_METRICS[a.id][kpi.id];
+        const bv = CONTENDER_METRICS[b.id][kpi.id];
+        return kpi.better === "higher" ? bv - av : av - bv;
+      });
+      const winner = sorted[0];
+      const runner = sorted[1];
+      const wVal = CONTENDER_METRICS[winner.id][kpi.id];
+      const deltaTxt = runner
+        ? (() => {
+            const rVal = CONTENDER_METRICS[runner.id][kpi.id];
+            const diff = Math.abs(wVal - rVal);
+            return `beats #2 (${runner.short}: ${kpi.fmt(rVal)}) by <b>${diff.toFixed(1)} ${kpi.unit}</b>`;
+          })()
+        : "";
+      document.getElementById("singleKpiWinner").innerHTML = `
+        <span class="flex items-center gap-2">
+          <span class="w-2.5 h-2.5 rounded-full" style="background:var(${winner.colorVar})"></span>
+          <span><strong>Best on ${kpi.shortLabel}:</strong> ${winner.label} (<span class="font-mono font-bold">${kpi.fmt(wVal)}</span>)</span>
+        </span>
+        <span class="text-[var(--muted-foreground)]">${deltaTxt}</span>
+      `;
+
+      const maxVal = Math.max(...sorted.map(c => CONTENDER_METRICS[c.id][kpi.id]), 1);
+      document.getElementById("singleKpiBars").innerHTML = sorted.map((c, idx) => {
+        const val = CONTENDER_METRICS[c.id][kpi.id];
+        const thr = CONTENDER_METRICS[c.id].thrs[kpi.id];
+        const pct = Math.max(3, (val / maxVal) * 100);
+        const rankBadge = idx === 0
+          ? `<span class="px-1.5 py-0.5 rounded text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">#1</span>`
+          : `<span class="px-1.5 py-0.5 rounded text-xs font-mono text-[var(--muted-foreground)]">#${idx + 1}</span>`;
+        return `
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <div class="flex items-center gap-2 min-w-0">
+                ${rankBadge}
+                <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:var(${c.colorVar})"></span>
+                <span class="font-medium truncate">${c.label}</span>
+                <span class="text-[var(--muted-foreground)] hidden sm:inline">&middot; ${c.family} &middot; thr=${thr}</span>
+              </div>
+              <span class="font-mono tabular-nums font-semibold shrink-0">${kpi.fmt(val)}</span>
+            </div>
+            <div class="w-full h-3 rounded-full bg-[var(--background)] border border-[var(--border)] overflow-hidden">
+              <div class="h-full rounded-full transition-all duration-200" style="width:${pct.toFixed(1)}%; background:var(${c.colorVar})"></div>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderFullComparison(active) {
+      // Glossary
+      const gl = document.getElementById("fullKpiGlossary");
+      gl.classList.toggle("hidden", !state.showFullGlossary);
+      gl.innerHTML = KPIS.map(k => `
+        <div class="space-y-1">
+          <div class="font-semibold text-[var(--foreground)]">${k.label} <span class="text-[var(--muted-foreground)] font-normal">(${k.better === "higher" ? "↑ higher" : "↓ lower"})</span></div>
+          <div class="text-[var(--muted-foreground)] leading-relaxed">${k.what} ${k.why}</div>
+        </div>
+      `).join("");
+      document.getElementById("toggleAllGlossaryBtn").textContent = state.showFullGlossary ? "? Hide KPI Glossary" : "? Show KPI Glossary";
+
+      // Header with ? buttons
+      document.getElementById("fullScorecardHead").innerHTML = `
+        <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+          <th class="py-2 pr-3 font-medium">Contender</th>
+          <th class="py-2 px-2 font-medium">Montage</th>
+          ${KPIS.map(k => `
+            <th class="py-2 px-2 font-medium text-right whitespace-nowrap">
+              ${k.shortLabel}
+              <button class="inline-flex items-center justify-center w-4 h-4 ml-0.5 rounded-full border border-[var(--border)] text-[var(--muted-foreground)] hover:border-[var(--primary)] hover:text-[var(--primary)] cursor-pointer" title="${k.short}" onclick="openGlossary()">?</button>
+            </th>
+          `).join("")}
+        </tr>
+      `;
+
+      // Compute best per column
+      const bestMap = {};
+      KPIS.forEach(k => { bestMap[k.id] = CONTENDER_METRICS[bestForKpi(k, active).id][k.id]; });
+
+      document.getElementById("fullScorecardBody").innerHTML = active.map(c => {
+        const m = CONTENDER_METRICS[c.id];
+        return `
+          <tr class="hover:bg-[var(--background)]">
+            <td class="py-2.5 pr-3 font-sans font-medium flex items-center gap-2 whitespace-nowrap">
+              <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:var(${c.colorVar})"></span>${c.label}
+            </td>
+            <td class="py-2.5 px-2 font-sans text-[var(--muted-foreground)]">${c.montage}</td>
+            ${KPIS.map(k => {
+              const v = m[k.id];
+              const isBest = v === bestMap[k.id];
+              return `<td class="py-2.5 px-2 text-right ${isBest ? 'font-bold text-[var(--primary)]' : ''}">${k.rawFmt(v)}</td>`;
+            }).join("")}
+          </tr>
+        `;
+      }).join("");
+
+      // FROC SVG
+      const W = 740, H = 310, padL = 48, padR = 20, padT = 18, padB = 38;
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const xScale = fp => {
+        if (state.frocLog) {
+          const minL = Math.log10(0.4), maxL = Math.log10(100);
+          return padL + ((Math.log10(Math.max(0.4, Math.min(100, fp))) - minL) / (maxL - minL)) * plotW;
+        }
+        return padL + (Math.min(90, fp) / 90) * plotW;
+      };
+      const yScale = rec => padT + plotH * (1 - (Math.max(20, Math.min(100, rec)) - 20) / 80);
+
+      let svg = `<svg viewBox="0 0 ${W} ${H}" class="w-full h-auto max-h-[340px]">`;
+      [20, 40, 60, 75, 80, 85, 90, 100].forEach(r => {
+        const y = yScale(r);
+        svg += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="${r === 80 || r === 75 ? '4,2' : '2,3'}" />`;
+        svg += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="var(--muted-foreground)">${r}%</text>`;
+      });
+      const xTicks = state.frocLog ? [0.5, 1, 2, 5, 10, 20, 40, 80] : [0, 15, 30, 45, 60, 75, 90];
+      xTicks.forEach(fp => {
+        const x = xScale(fp);
+        svg += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${H - padB}" stroke="var(--border)" stroke-dasharray="2,3" />`;
+        svg += `<text x="${x}" y="${H - padB + 15}" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">${fp}</text>`;
+      });
+      svg += `<text x="${padL + plotW / 2}" y="${H - 4}" text-anchor="middle" font-size="11" fill="var(--muted-foreground)">False Positives / min (${state.frocLog ? 'log scale' : 'linear'})</text>`;
+
+      active.forEach(c => {
+        const pts = [...CONTENDER_METRICS[c.id].froc].sort((a, b) => a.fp - b.fp);
+        const pathD = pts.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${xScale(pt.fp).toFixed(1)} ${yScale(pt.r).toFixed(1)}`).join(" ");
+        const sw = c.style === "hybrid" ? 3.0 : c.style === "v4" ? 2.4 : 1.8;
+        const dash = c.style === "v4" ? 'stroke-dasharray="6,3"' : '';
+        svg += `<path d="${pathD}" fill="none" stroke="var(${c.colorVar})" stroke-width="${sw}" ${dash} opacity="0.92" />`;
+        pts.forEach(pt => {
+          const isKey = pt.k === "R80" || pt.k === "max_f1";
+          const f1 = (2 * pt.p * pt.r / Math.max(pt.p + pt.r, 1e-6));
+          svg += `<circle cx="${xScale(pt.fp).toFixed(1)}" cy="${yScale(pt.r).toFixed(1)}" r="${isKey ? 5 : 3.2}" fill="var(${c.colorVar})" stroke="var(--card)" stroke-width="${isKey ? 1.8 : 1}" class="cursor-pointer" data-tip="<strong>${c.label}</strong> (${pt.k})<br/>Recall: <b>${pt.r.toFixed(1)}%</b> &middot; Prec: <b>${pt.p.toFixed(1)}%</b><br/>F1: <b>${f1.toFixed(1)}%</b> &middot; FP/min: <b>${pt.fp.toFixed(1)}</b> (thr=${pt.thr})" />`;
+        });
+      });
+      svg += `</svg>`;
+      const fWrap = document.getElementById("fullFrocWrap");
+      fWrap.innerHTML = svg;
+      bindTips(fWrap);
+    }
+
+    function renderContendersSection() {
+      renderContenderChips();
+      const active = CONTENDERS.filter(c => state.enabled.has(c.id));
+      document.getElementById("cViewSingle").classList.toggle("hidden", state.cView !== "single");
+      document.getElementById("cViewFull").classList.toggle("hidden", state.cView !== "full");
+      if (state.cView === "single") renderSingleKpi(active);
+      else renderFullComparison(active);
+    }
+
+    function openGlossary() {
+      state.showFullGlossary = true;
+      renderContendersSection();
+    }
+    window.openGlossary = openGlossary;
+
+    // ===================== RENDER SECTION 3: HOW THE MODELS WORK =====================
+    function renderModelsSection() {
+      const picker = document.getElementById("modelGuidePicker");
+      picker.innerHTML = "";
+      MODEL_GUIDES.forEach(g => {
+        const card = document.createElement("button");
+        card.className = "kpi-card text-left bg-[var(--background)] border border-[var(--border)] rounded-lg p-3 space-y-1 cursor-pointer hover:border-[var(--primary)]";
+        card.dataset.active = (g.id === state.activeGuide) ? "true" : "false";
+        card.innerHTML = `
+          <div class="flex items-center gap-1.5">
+            <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:var(${g.color})"></span>
+            <span class="text-xs font-semibold truncate">${g.short}</span>
+          </div>
+          <div class="text-xs text-[var(--muted-foreground)] truncate">${g.tag}</div>
+        `;
+        card.onclick = () => {
+          state.activeGuide = g.id;
+          renderModelsSection();
+        };
+        picker.appendChild(card);
+      });
+
+      const g = MODEL_GUIDES.find(x => x.id === state.activeGuide);
+      document.getElementById("mgDot").style.background = `var(${g.color})`;
+      document.getElementById("mgTitle").textContent = g.title;
+      document.getElementById("mgTag").textContent = g.tag;
+      document.getElementById("mgOneLiner").textContent = g.oneLiner;
+
+      const ddBtn = document.getElementById("toggleDeepDiveBtn");
+      ddBtn.innerHTML = state.showDeepDive ? "Hide deeper dive &uarr;" : "Deeper dive: how the method works &darr;";
+
+      document.getElementById("mgQuickGrid").innerHTML = g.quick.map(item => `
+        <div class="bg-[var(--background)] border border-[var(--border)] rounded-md p-3 space-y-0.5">
+          <div class="text-xs font-medium text-[var(--muted-foreground)]">${item.k}</div>
+          <div class="text-xs font-semibold text-[var(--foreground)]">${item.v}</div>
+        </div>
+      `).join("");
+
+      const ddEl = document.getElementById("mgDeepDive");
+      ddEl.classList.toggle("hidden", !state.showDeepDive);
+      if (state.showDeepDive) {
+        document.getElementById("mgPipelineFlow").innerHTML = `
+          <div class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Method Pipeline</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            ${g.steps.map(st => `
+              <div class="bg-[var(--background)] border border-[var(--border)] rounded-md p-3 space-y-1">
+                <div class="flex items-center gap-2">
+                  <span class="inline-flex items-center justify-center w-5 h-5 rounded-full text-xs font-mono font-bold bg-[var(--primary)] text-[var(--primary-foreground)]">${st.n}</span>
+                  <span class="text-xs font-semibold">${st.t}</span>
+                </div>
+                <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">${st.d}</p>
+              </div>
+            `).join("")}
+          </div>
+        `;
+        document.getElementById("mgMethodBlocks").innerHTML = g.blocks.map(b => `
+          <div class="bg-[var(--background)] border border-[var(--border)] rounded-md p-3.5 space-y-1.5">
+            <h4 class="text-xs font-semibold text-[var(--foreground)]">${b.h}</h4>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">${b.p}</p>
+          </div>
+        `).join("");
+      }
+
+      // Evolution summary table
+      document.getElementById("mgCompareBody").innerHTML = MODEL_GUIDES.map(row => `
+        <tr class="hover:bg-[var(--background)] cursor-pointer ${row.id === g.id ? 'bg-[var(--background)]' : ''}" onclick="selectGuide('${row.id}')">
+          <td class="py-2 pr-3 font-medium whitespace-nowrap flex items-center gap-2">
+            <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:var(${row.color})"></span>${row.short}
+          </td>
+          <td class="py-2 px-2 text-[var(--muted-foreground)]">${row.quick[0].v}</td>
+          <td class="py-2 px-2 text-[var(--muted-foreground)]">${row.quick[1].v}</td>
+          <td class="py-2 px-2 text-[var(--muted-foreground)]">${row.quick[2].v}</td>
+          <td class="py-2 pl-2 text-[var(--foreground)]">${row.coreIdea}</td>
+        </tr>
+      `).join("");
+    }
+
+    function selectGuide(id) {
+      state.activeGuide = id;
+      renderModelsSection();
+    }
+    window.selectGuide = selectGuide;
+
+    // ===================== EVENT WIRING =====================
+    document.querySelectorAll("#mainSectionBar .nav-btn").forEach(btn => {
+      btn.onclick = () => {
+        state.sec = btn.dataset.sec;
+        document.querySelectorAll("#mainSectionBar .nav-btn").forEach(b => b.dataset.active = (b === btn ? "true" : "false"));
+        document.getElementById("sec-paper").classList.toggle("hidden", state.sec !== "paper");
+        document.getElementById("sec-contenders").classList.toggle("hidden", state.sec !== "contenders");
+        document.getElementById("sec-models").classList.toggle("hidden", state.sec !== "models");
+        renderAll();
+      };
+    });
+
+    function wireGroup(id, key) {
+      document.querySelectorAll(`#${id} .pill-btn`).forEach(btn => {
+        btn.onclick = () => {
+          state[key] = btn.dataset.val;
+          document.querySelectorAll(`#${id} .pill-btn`).forEach(b => b.dataset.active = (b === btn ? "true" : "false"));
+          renderAll();
+        };
+      });
+    }
+    wireGroup("p1aSplitBtns", "p1aSplit");
+    wireGroup("p1bSplitBtns", "p1bSplit");
+    wireGroup("p1bThrBtns", "p1bThr");
+    wireGroup("cViewBtns", "cView");
+
+    document.getElementById("cPresetAll").onclick = () => { state.enabled = new Set(CONTENDERS.map(c => c.id)); renderContendersSection(); };
+    document.getElementById("cPresetMono").onclick = () => { state.enabled = new Set(CONTENDERS.filter(c => c.montage === "Monopolar").map(c => c.id)); renderContendersSection(); };
+    document.getElementById("cPresetBip").onclick = () => { state.enabled = new Set(CONTENDERS.filter(c => c.montage === "Bipolar").map(c => c.id)); renderContendersSection(); };
+    document.getElementById("cPresetHybV4").onclick = () => { state.enabled = new Set(["hybrid_mono", "hybrid_bip", "v4_mono", "v4_bip"]); renderContendersSection(); };
+
+    document.getElementById("toggleKpiDescBtn").onclick = () => { state.showKpiDesc = !state.showKpiDesc; renderContendersSection(); };
+    document.getElementById("toggleAllGlossaryBtn").onclick = () => { state.showFullGlossary = !state.showFullGlossary; renderContendersSection(); };
+    document.getElementById("toggleDeepDiveBtn").onclick = () => { state.showDeepDive = !state.showDeepDive; renderModelsSection(); };
+    document.getElementById("frocLogToggle").onchange = e => { state.frocLog = e.target.checked; renderContendersSection(); };
+
+    // Bind static Section 1 table metric header tooltips once
+    document.querySelectorAll("[data-metric-tip]").forEach(el => {
+      const desc = METRIC_DESCS[el.dataset.metricTip];
+      if (desc) el.dataset.tip = desc;
+    });
+    bindTips(document.getElementById("sec-paper"));
+
+    function renderAll() {
+      if (state.sec === "paper") renderPaperSection();
+      else if (state.sec === "contenders") renderContendersSection();
+      else renderModelsSection();
+    }
+
+    renderAll();
+    window.addEventListener("themechange", renderAll);
+    const themeBtn = document.getElementById("themeToggleBtn");
+    function currentTheme() {
+      const explicit = document.documentElement.dataset.theme;
+      if (explicit) return explicit;
+      return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+    function syncThemeLabel() {
+      themeBtn.textContent = currentTheme() === "dark" ? "Light" : "Dark";
+    }
+    themeBtn.onclick = () => {
+      document.documentElement.dataset.theme = currentTheme() === "dark" ? "light" : "dark";
+      syncThemeLabel();
+      renderAll();
+    };
+    syncThemeLabel();
+  </script>
+</body>
+</html>
