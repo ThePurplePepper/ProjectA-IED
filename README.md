@@ -22,3 +22,4 @@ The GUI looks for recordings in `data/` by default and can generate a synthetic 
 - [Development and environment setup](docs/development.md) — local and cluster workflows, dependencies, and data hygiene.
 - [Annotation GUI guide](docs/gui.md) — data formats, review controls, 3D view, and saved annotations.
 - [IED candidate detector](docs/detector.md) — algorithm, parameters, and benchmarks.
+- [Model training foundation](docs/training.md) — Lightning DataModule, base model, `scripts/train.py`, and W&B tracking.
