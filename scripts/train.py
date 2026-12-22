@@ -110,6 +110,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "run_name": run_name,
         "seed": seed,
         "model": {"name": model_name, **arch},
+        "parameters": sum(p.numel() for p in model.parameters()),
         "resolved_pos_weight": opt.get("pos_weight"),
         "data": dm.summary(),
         "git": git_revision(),

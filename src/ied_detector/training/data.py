@@ -11,7 +11,8 @@ Expert marks are points in time. A window ``[start, start + window_sec)`` is
 * unknown (-1) otherwise. Unreviewed time is never treated as negative.
 
 Falach et al. (2024) annotated the full exported 1-5 minute segment, so with
-``review_coverage="full_recording"`` each recording is one reviewed interval. Channel-level coverage
+``review_coverage="full_recording"`` each recording is one reviewed interval. ``review_overrides`` replaces
+that per patient or recording (explicit intervals, or ``[]`` for no reviewed time) where coverage is in doubt. Channel-level coverage
 differs between centres (full montage for 10 UCLA patients, mainly medial MTL contacts otherwise), so
 targets are window-level only.
 """
@@ -36,6 +37,7 @@ from torch.utils.data import DataLoader, Dataset
 from ied_detector.data_loader import RecordingInfo, discover_recordings, load_recording
 from ied_detector.displayer import BidsEventsDisplayer
 from ied_detector.signal_utils import bandpass, notch, to_bipolar
+from ied_detector.training.layout import NO_NEIGHBOR, ChannelLayout, channel_layout
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +60,9 @@ class DataConfig:
     label_edge_sec: float = 0.1
     label_tolerance_sec: float = 0.25
     review_coverage: Literal["full_recording", "none"] = "full_recording"
+    # subject id or recording key -> reviewed [start_sec, end_sec] intervals ([] = nothing reviewed)
+    review_overrides: dict[str, list[list[float]]] | None = None
+    unmapped_channels: Literal["isolate", "error"] = "isolate"  # channels without a shaft position
     include_unknown: bool = False
     sfreq: float = 1000.0
     reference: Literal["as_recorded", "bipolar"] = "as_recorded"
@@ -222,6 +227,11 @@ class PreparedRecording:
     starts: np.ndarray
     labels: np.ndarray
     annotations: RecordingAnnotations
+    layout: ChannelLayout | None = None
+
+    def __post_init__(self) -> None:
+        if self.layout is None:
+            self.layout = channel_layout(self.ch_names)
 
 
 class WindowDataset(Dataset):
@@ -276,20 +286,27 @@ class WindowDataset(Dataset):
             "recording_key": rec.key,
             "subject_id": rec.subject_id,
             "channel_names": list(rec.ch_names),
+            "channel_neighbors": torch.from_numpy(rec.layout.neighbors),
         }
         return self.transform(item) if self.transform else item
 
 
 def collate_windows(items: list[dict[str, Any]]) -> dict[str, Any]:
-    """Zero-pad to the largest channel count in the batch; ``channel_mask`` marks real channels."""
+    """Zero-pad to the largest channel count in the batch; ``channel_mask`` marks real channels.
+
+    ``channel_neighbors`` ``(batch, channels, 2)`` holds within-shaft neighbour indices (-1 for none and
+    for padding); see :mod:`ied_detector.training.layout`.
+    """
     n_ch = max(it["x"].shape[0] for it in items)
     x = torch.zeros(len(items), n_ch, items[0]["x"].shape[1], dtype=torch.float32)
     mask = torch.zeros(len(items), n_ch, dtype=torch.bool)
+    neighbors = torch.full((len(items), n_ch, 2), NO_NEIGHBOR, dtype=torch.long)
     for b, it in enumerate(items):
         c = it["x"].shape[0]
         x[b, :c] = it["x"]
         mask[b, :c] = True
-    batch: dict[str, Any] = {"x": x, "channel_mask": mask}
+        neighbors[b, :c] = it["channel_neighbors"]
+    batch: dict[str, Any] = {"x": x, "channel_mask": mask, "channel_neighbors": neighbors}
     for key in ("y", "label_mask", "recording_index", "start_sample", "start_sec", "sfreq"):
         batch[key] = torch.stack([it[key] for it in items])
     for key in ("recording_key", "subject_id", "channel_names"):
@@ -339,10 +356,20 @@ class IEDDataModule(L.LightningDataModule):
         data, ch_names = preprocess(raw, ch_names, rec.sfreq, self.cfg, rec.line_freq)
         duration = data.shape[1] / self.cfg.sfreq
         ann = read_annotations(info, duration, rec.ch_names, self.cfg.review_coverage)
+        overrides = self.cfg.review_overrides or {}
+        override = overrides.get(info.key, overrides.get(info.subject_id))
+        if override is not None:
+            ann.reviewed = [(float(lo), min(float(hi), duration)) for lo, hi in override]
+        layout = channel_layout(ch_names)
+        if layout.unmapped:
+            msg = f"{info.key}: {len(layout.unmapped)} channel(s) without a within-shaft position: {layout.unmapped}"
+            if self.cfg.unmapped_channels == "error":
+                raise ValueError(msg)
+            log.warning("%s (isolated from spatial layers)", msg)
         starts = np.arange(0.0, duration - self.cfg.window_sec + 1e-9, self.cfg.stride_sec)
         labels = label_windows(starts, self.cfg.window_sec, ann.onsets, ann.reviewed,
                                self.cfg.label_edge_sec, self.cfg.label_tolerance_sec)
-        return PreparedRecording(info.key, info.subject_id, data, ch_names, starts, labels, ann)
+        return PreparedRecording(info.key, info.subject_id, data, ch_names, starts, labels, ann, layout)
 
     def setup(self, stage: str | None = None) -> None:
         if self.split is None:
@@ -407,6 +434,10 @@ class IEDDataModule(L.LightningDataModule):
                 labels = self.datasets[name].labels
                 out[f"{name}/windows"] = len(labels)
                 out[f"{name}/positive_windows"] = int((labels == POSITIVE).sum())
+                recs = self.datasets[name].recordings
+                out[f"{name}/unmapped_channels"] = sum(len(r.layout.unmapped) for r in recs)
+                out[f"{name}/reviewed_hours"] = sum(hi - lo for r in recs for lo, hi in r.annotations.reviewed) / 3600
+        out["review_overrides"] = len(self.cfg.review_overrides or {})
         return out
 
     def state_dict(self) -> dict[str, Any]:

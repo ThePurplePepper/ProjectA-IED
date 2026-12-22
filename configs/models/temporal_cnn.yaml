@@ -1,0 +1,9 @@
+# Model 1 (temporal_cnn): shared per-contact 1D CNN -> masked mean pooling -> window classifier.
+# Select with: -o model.name=temporal_cnn. Keys here are overridden by model.* in the training config.
+# Parameters at data.sfreq=1000: 60,753.
+n_filters: 16             # filters per stem branch
+kernel_ms: [15, 50, 150]  # multi-scale stem kernels (ms): spike, sharp wave, slow after-wave
+n_blocks: 3               # strided conv blocks after the stem
+embed_dim: 64             # per-contact embedding size
+head_hidden: 32
+dropout: 0.1

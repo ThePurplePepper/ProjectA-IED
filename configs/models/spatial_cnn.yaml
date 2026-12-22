@@ -1,0 +1,12 @@
+# Model 2 (spatial_cnn): Model 1 + residual kernel-3 convolution along each electrode shaft before pooling.
+# Temporal encoder, pooling and head settings must match configs/models/temporal_cnn.yaml so the shaft
+# layer is the only architectural difference.
+# Parameters at data.sfreq=1000: 73,233 (+12,480 vs Model 1, +20.5%; 3 * embed_dim^2 + biases + LayerNorm
+# per spatial layer).
+n_filters: 16
+kernel_ms: [15, 50, 150]
+n_blocks: 3
+embed_dim: 64
+head_hidden: 32
+dropout: 0.1
+spatial_layers: 1         # number of stacked within-shaft layers
