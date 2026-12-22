@@ -1,0 +1,58 @@
+# Training configuration for scripts/train.py. Override any key from the command line, e.g.
+#   uv run python scripts/train.py -o trainer.max_epochs=2 -o wandb.mode=disabled
+# Architecture-specific settings live in configs/models/<model.name>.yaml (optional), not here.
+
+seed: 0                     # model/training seed (the split has its own data.split_seed)
+output_dir: outputs/runs    # ignored by Git; holds checkpoints and run metadata
+run_name: null              # default: <model>-<timestamp>
+run_test: false             # keep the test partition untouched until final comparisons
+
+data:
+  root: data/ieeg_ieds_bids
+  split_path: outputs/splits/falach_patients_seed0.json  # created on first run, then reused
+  split_seed: 0
+  val_fraction: 0.2
+  test_fraction: 0.2
+  subjects: null            # optional list of patient ids to restrict to
+  window_sec: 1.0
+  stride_sec: 0.5
+  label_edge_sec: 0.1       # a mark must be this far inside a window for a positive label
+  label_tolerance_sec: 0.25 # marks this close to (but not inside) the window make it unknown
+  review_coverage: full_recording  # Falach annotated the whole exported segment; "none" = all non-positive unknown
+  include_unknown: false    # keep unknown windows (masked out of the loss) instead of dropping them
+  sfreq: 1000.0
+  reference: as_recorded    # as_recorded (scalp reference, as annotated) | bipolar
+  l_freq: 0.5
+  h_freq: 200.0
+  notch: true
+  normalize: recording      # recording (per-channel robust z-score) | train (global, fitted on train) | none
+  batch_size: 64
+  num_workers: 0
+
+model:
+  name: tiny_test
+
+optimizer:
+  lr: 0.001
+  weight_decay: 0.0001
+  pos_weight: auto          # auto = negatives/positives in the training windows; null disables
+
+trainer:
+  max_epochs: 20
+  accelerator: auto
+  devices: 1
+  deterministic: true
+  log_every_n_steps: 10
+
+checkpoint:
+  monitor: val/auprc
+  mode: max
+  save_top_k: 1
+  save_last: true
+
+wandb:
+  mode: offline             # online | offline | disabled
+  project: projecta-ied
+  entity: null
+  tags: []
+  log_model: false          # do not upload checkpoints unless the W&B project permits it
