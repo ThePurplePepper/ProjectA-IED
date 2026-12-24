@@ -1,8 +1,11 @@
 """Shared Lightning behaviour for IED window classifiers.
 
-Subclasses implement ``forward(x, channel_mask) -> logits`` with ``x`` of shape
-``(batch, channels, samples)`` and ``channel_mask`` of shape ``(batch, channels)``; they return one
-logit per window. Architecture-specific layers and hyperparameters belong to the subclass.
+Subclasses implement ``forward(x, channel_mask, channel_neighbors=None) -> logits`` with ``x`` of shape
+``(batch, channels, samples)``, ``channel_mask`` of shape ``(batch, channels)`` and optional
+``channel_neighbors`` ``(batch, channels, 2)`` within-shaft neighbour indices (-1 = none; see
+:mod:`ied_detector.training.layout`). They return one logit per window. Models that do not use spatial
+information ignore ``channel_neighbors``. Architecture-specific layers and hyperparameters belong to
+the subclass.
 """
 
 from __future__ import annotations
@@ -37,11 +40,15 @@ class BaseIEDModel(L.LightningModule):
         self.val_metrics = metrics.clone(prefix="val/")
         self.test_metrics = metrics.clone(prefix="test/")
 
-    def forward(self, x: torch.Tensor, channel_mask: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, channel_mask: torch.Tensor,
+                channel_neighbors: torch.Tensor | None = None) -> torch.Tensor:
         raise NotImplementedError
 
+    def batch_logits(self, batch: dict[str, Any]) -> torch.Tensor:
+        return self(batch["x"], batch["channel_mask"], batch.get("channel_neighbors")).reshape(-1)
+
     def _shared_step(self, batch: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        logits = self(batch["x"], batch["channel_mask"]).reshape(-1)
+        logits = self.batch_logits(batch)
         keep = batch["label_mask"]
         logits, y = logits[keep], batch["y"][keep]
         pos_weight = self.hparams.pos_weight
@@ -71,7 +78,7 @@ class BaseIEDModel(L.LightningModule):
         self._eval_step(batch, "test", self.test_metrics)
 
     def predict_step(self, batch: dict[str, Any], batch_idx: int) -> dict[str, Any]:
-        prob = torch.sigmoid(self(batch["x"], batch["channel_mask"]).reshape(-1))
+        prob = torch.sigmoid(self.batch_logits(batch))
         return {"prob": prob.cpu(), "recording_key": batch["recording_key"], "start_sec": batch["start_sec"].cpu()}
 
     def configure_optimizers(self) -> torch.optim.Optimizer:
@@ -87,7 +94,8 @@ class TinyTestModel(BaseIEDModel):
         self.conv = nn.Conv1d(1, hidden, kernel_size=7, stride=4)
         self.head = nn.Linear(hidden, 1)
 
-    def forward(self, x: torch.Tensor, channel_mask: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, channel_mask: torch.Tensor,
+                channel_neighbors: torch.Tensor | None = None) -> torch.Tensor:
         b, c, t = x.shape
         h = F.relu(self.conv(x.reshape(b * c, 1, t))).mean(-1)
         scores = self.head(h).reshape(b, c).masked_fill(~channel_mask, float("-inf"))

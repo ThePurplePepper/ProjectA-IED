@@ -19,6 +19,8 @@ data:
   label_edge_sec: 0.1       # a mark must be this far inside a window for a positive label
   label_tolerance_sec: 0.25 # marks this close to (but not inside) the window make it unknown
   review_coverage: full_recording  # Falach annotated the whole exported segment; "none" = all non-positive unknown
+  review_overrides: null    # {subject_or_recording_key: [[start_sec, end_sec], ...]}; [] = nothing reviewed
+  unmapped_channels: isolate  # channels without a within-shaft position: isolate (warn) | error
   include_unknown: false    # keep unknown windows (masked out of the loss) instead of dropping them
   sfreq: 1000.0
   reference: as_recorded    # as_recorded (scalp reference, as annotated) | bipolar
