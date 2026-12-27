@@ -155,3 +155,42 @@ class SuspectedIEDDisplayer(BaseEventDisplayer):
     def get_candidates(self, recording: Recording) -> pd.DataFrame:
         raw = scan_range(recording, tmin=self.tmin, tmax=self.tmax, cfg=self.config, channels=self.channels)
         return rescore_candidates(raw, self.config, apply_filters=True)
+
+
+@dataclass
+class FalachLGBMDisplayer(BaseEventDisplayer):
+    """Falach et al. (2024) 14-feature LightGBM candidate detector (1:1 or unbalanced regularized)."""
+
+    variant: str = "falach_unbal_reg"
+    threshold: float = 0.10
+    window_sec: float = 0.2
+    tmin: float = 0.0
+    tmax: float | None = None
+    cache_dir: Path = field(default_factory=lambda: Path(".cache"))
+    name: str = "falach_lgbm"
+
+    def get_candidates(self, recording: Recording) -> pd.DataFrame:
+        from ied_detector.falach_lgbm import (
+            FALACH_VARIANT_1TO1,
+            falach_epochs_to_candidates,
+            get_or_train_falach_booster,
+            score_falach_chunk,
+        )
+
+        booster, _ = get_or_train_falach_booster(
+            self.variant, cache_dir=self.cache_dir, exclude_subject=recording.subject_id
+        )
+        end = recording.duration_sec if self.tmax is None else min(self.tmax, recording.duration_sec)
+        bids_cache = self.cache_dir / "falach_bids_all_monopolar.parquet"
+        ep_df = score_falach_chunk(recording, self.tmin, end, booster, bids_cache_path=bids_cache)
+        label = "Falach 1:1 LGBM" if self.variant == FALACH_VARIANT_1TO1 else "Falach Unbal-Reg LGBM"
+        return falach_epochs_to_candidates(
+            ep_df,
+            recording_id=recording.recording_id,
+            subject_id=recording.subject_id,
+            threshold=self.threshold,
+            window_sec=self.window_sec,
+            duration_limit_sec=recording.duration_sec,
+            variant_label=label,
+            id_prefix=self.variant,
+        )

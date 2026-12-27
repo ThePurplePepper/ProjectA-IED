@@ -1,0 +1,13 @@
+# Two-stage (or windowed) 2D Spectrogram CNN (AiED-inspired, compact ResNet2D + contact attention).
+# Select with: -o model.name=spectrogram_cnn (or --config configs/two_stage_spectrogram.yaml).
+base_channels: 16       # 2D ResNet stem width (stages: 16 -> 32 -> 64)
+embed_dim: 64           # per-contact spectrogram embedding size
+head_hidden: 32
+dropout: 0.15
+n_fft_ms: 256.0         # 256 ms STFT window (3.9 Hz resolution at 1 kHz: resolves slow waves + spikes)
+hop_ms: 20.0            # 20 ms hop (~51 frames over a 1.0 s [-0.5 s, +0.5 s] peak-centered window)
+f_min_hz: 1.0
+f_max_hz: 200.0
+spatial_layers: 0       # set to 1 to enable within-shaft ShaftConv mixing before contact pooling
+pool: attention         # attention (masked gated attention) | mean | max
+attn_dim: 32

@@ -416,6 +416,59 @@ class AnnotatorSidebarTest(unittest.TestCase):
             expected_counts("Expert channels"),
         )
 
+    def test_falach_classifiers_presets_thresholds_and_stats(self) -> None:
+        app = self.app
+        model_sel = app.selectbox(key="det_model_sel")
+        self.assertEqual(
+            list(model_sel.options),
+            [
+                "v4 Multi-Sign (Unsupervised)",
+                "Falach LightGBM (1:1 Undersampled)",
+                "Falach LightGBM (Unbalanced Regularized)",
+            ],
+        )
+
+        # 1) Falach LightGBM (1:1 Undersampled)
+        model_sel.select("Falach LightGBM (1:1 Undersampled)").run()
+        self.assertFalse(app.exception)
+        self.assertFalse(app.error)
+        self.assertTrue(any("ch-epochs scored" in info.value for info in app.info))
+        self.assertEqual(app.slider(key="falach_1to1_thr_slider").value, 0.96)
+        app.toggle(key="show_falach_1to1_stats").set_value(True).run()
+        self.assertFalse(app.exception)
+        self.assertFalse(app.error)
+        self.assertTrue(any("Threshold: 0.960" in c.value for c in app.sidebar.caption))
+        self.assertTrue(any("PR-AUC **41.4%**" in m.value for m in app.sidebar.markdown))
+        app.selectbox(key="falach_1to1_preset").select("Paper ERP 0.80 (Recall 91%)").run()
+        self.assertFalse(app.exception)
+        self.assertAlmostEqual(app.slider(key="falach_1to1_thr_slider").value, 0.80)
+        app.slider(key="falach_1to1_thr_slider").set_value(0.50).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.selectbox(key="falach_1to1_preset").value, "Default 0.50 (Recall 95%)")
+
+        # 2) Falach LightGBM (Unbalanced Regularized)
+        app.selectbox(key="det_model_sel").select("Falach LightGBM (Unbalanced Regularized)").run()
+        self.assertFalse(app.exception)
+        self.assertFalse(app.error)
+        self.assertTrue(any("ch-epochs scored" in info.value for info in app.info))
+        self.assertAlmostEqual(app.slider(key="falach_unbal_reg_thr_slider").value, 0.10)
+        app.toggle(key="show_falach_unbal_reg_stats").set_value(True).run()
+        self.assertFalse(app.exception)
+        self.assertFalse(app.error)
+        self.assertTrue(any("Threshold: 0.10" in c.value for c in app.sidebar.caption))
+        self.assertTrue(any("PR-AUC **44.4%**" in m.value for m in app.sidebar.markdown))
+        app.selectbox(key="falach_unbal_reg_preset").select("Max F1 0.50 (Prec 61%)").run()
+        self.assertFalse(app.exception)
+        self.assertAlmostEqual(app.slider(key="falach_unbal_reg_thr_slider").value, 0.50)
+        app.slider(key="falach_unbal_reg_thr_slider").set_value(0.01).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.selectbox(key="falach_unbal_reg_preset").value, "Custom")
+
+        # 3) Switch back to v4 seamlessly without threshold range conflicts
+        app.selectbox(key="det_model_sel").select("v4 Multi-Sign (Unsupervised)").run()
+        self.assertFalse(app.exception)
+        self.assertAlmostEqual(app.slider(key="det_thr_slider").value, 0.60)
+
 
 if __name__ == "__main__":
     unittest.main()

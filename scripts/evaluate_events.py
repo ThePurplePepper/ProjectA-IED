@@ -80,10 +80,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         parser.error("give at least one --run or --detector")
 
     runs = [load_run(r) for r in args.run]
-    data_cfgs = {json.dumps(cfg["data"], sort_keys=True) for _, _, cfg, _ in runs}
-    if len(data_cfgs) > 1:
-        raise SystemExit("Runs use different data settings; compare models trained with identical preprocessing")
-    data_cfg = runs[0][2]["data"] if runs else load_config(args.config, args.override)["data"]
+    eval_keys = ("root", "split_path", "split_seed", "val_fraction", "test_fraction",
+                 "subjects", "review_coverage", "review_overrides")
+    if runs:
+        eval_sigs = {json.dumps({k: cfg["data"].get(k) for k in eval_keys}, sort_keys=True) for _, _, cfg, _ in runs}
+        if len(eval_sigs) > 1:
+            raise SystemExit("Runs use different splits or review settings; compare on identical partitions")
+    base_data_cfg = runs[0][2]["data"] if runs else load_config(args.config, args.override)["data"]
 
     selection: dict[str, Any] | None = None
     if args.partition == "test":
@@ -95,21 +98,33 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         if selection["rules"] != {"tolerance_sec": args.tolerance, "merge_gap_sec": args.merge_gap}:
             raise SystemExit("Matching/merging rules differ from the validation selection")
 
-    dm = IEDDataModule(DataConfig(**data_cfg))
-    if runs:
-        ckpt = torch.load(runs[0][3], map_location="cpu", weights_only=False)
-        state = ckpt.get(IEDDataModule.__qualname__)
-        if state:
-            dm.load_state_dict(state)
-    dm.setup("validate" if args.partition == "val" else "test")
-    if selection and selection["data_version"] != dm.data_version():
+    dm_cache: dict[str, IEDDataModule] = {}
+
+    def get_dm(d_cfg: dict[str, Any], ckpt_path: Path | None) -> IEDDataModule:
+        key = json.dumps(d_cfg, sort_keys=True)
+        if key not in dm_cache:
+            module = IEDDataModule(DataConfig(**d_cfg))
+            if ckpt_path is not None:
+                ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+                state = ckpt.get(IEDDataModule.__qualname__)
+                if state:
+                    module.load_state_dict(state)
+            module.setup("validate" if args.partition == "val" else "test")
+            dm_cache[key] = module
+        return dm_cache[key]
+
+    dm = get_dm(base_data_cfg, runs[0][3] if runs else None)
+    if selection and selection["split_version"] != dm.summary()["split_version"]:
+        raise SystemExit("Split version differs from the validation selection")
+    if selection and len(dm_cache) == 1 and selection["data_version"] != dm.data_version():
         raise SystemExit("Data version differs from the validation selection")
-    scale = dm.scale or (0.0, 1.0)
 
     methods: dict[str, tuple[list[EvalRecording], np.ndarray]] = {}
-    for name, model_name, _, ckpt_path in runs:
+    for name, model_name, run_cfg, ckpt_path in runs:
+        run_dm = get_dm(run_cfg["data"], ckpt_path)
+        run_scale = run_dm.scale or (0.0, 1.0)
         model = MODEL_REGISTRY[model_name].load_from_checkpoint(ckpt_path, map_location="cpu")
-        recs = model_eval_recordings(model, dm.datasets[args.partition].recordings, dm.cfg, scale, args.merge_gap)
+        recs = model_eval_recordings(model, run_dm.datasets[args.partition].recordings, run_dm.cfg, run_scale, args.merge_gap)
         methods[name] = (recs, MODEL_THRESHOLDS)
     if args.detector:
         methods["rule_based_detector"] = (detector_eval_recordings(dm, args.partition), DETECTOR_THRESHOLDS)
