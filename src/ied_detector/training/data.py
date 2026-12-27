@@ -35,6 +35,7 @@ from scipy.signal import resample_poly
 from torch.utils.data import DataLoader, Dataset
 
 from ied_detector.data_loader import RecordingInfo, discover_recordings, load_recording
+from ied_detector.detector import DetectorConfig, rescore_candidates, scan_range
 from ied_detector.displayer import BidsEventsDisplayer
 from ied_detector.signal_utils import bandpass, notch, to_bipolar
 from ied_detector.training.layout import NO_NEIGHBOR, ChannelLayout, channel_layout
@@ -57,6 +58,13 @@ class DataConfig:
     subjects: list[str] | None = None
     window_sec: float = 1.0
     stride_sec: float = 0.5
+    context_pad_sec: float = 0.0  # extra continuous context on each side (e.g. STFT margin)
+    sampling_mode: Literal["grid", "v4_candidates"] = "grid"
+    stage1_floor_score: float = 0.20  # permissive Stage-1 v4 floor when sampling_mode="v4_candidates"
+    stage1_confidence_threshold: float | None = None  # optional calibrated v4 confidence filter for Stage 1
+    stage1_match_tol_sec: float = 0.25  # max peak-to-onset distance to mark a Stage-1 candidate positive
+    stage1_include_missed_positives: bool = True  # train-only: add expert onsets missed by Stage 1
+    train_jitter_sec: float = 0.0  # train-only random temporal shift (±sec) for peak-centered robustness
     label_edge_sec: float = 0.1
     label_tolerance_sec: float = 0.25
     review_coverage: Literal["full_recording", "none"] = "full_recording"
@@ -76,6 +84,14 @@ class DataConfig:
     @property
     def window_samples(self) -> int:
         return int(round(self.window_sec * self.sfreq))
+
+    @property
+    def context_pad_samples(self) -> int:
+        return int(round(self.context_pad_sec * self.sfreq))
+
+    @property
+    def input_samples(self) -> int:
+        return self.window_samples + 2 * self.context_pad_samples
 
 
 # ---------------------------------------------------------------------------- annotations and labels
@@ -127,6 +143,46 @@ def label_windows(starts: np.ndarray, window_sec: float, onsets: np.ndarray,
         labels[any_in(starts - tolerance_sec, ends + tolerance_sec)] = UNKNOWN
         labels[any_in(starts + edge_sec, ends - edge_sec)] = POSITIVE
     return labels
+
+
+def label_candidate_peaks(peaks: np.ndarray, onsets: np.ndarray, reviewed: Sequence[tuple[float, float]],
+                          match_tol_sec: float, exclusion_tol_sec: float) -> np.ndarray:
+    """Return int8 labels (1 positive, 0 negative, -1 unknown) for peak-centered Stage-1 candidates."""
+    peaks = np.asarray(peaks, dtype=np.float64)
+    labels = np.full(len(peaks), UNKNOWN, dtype=np.int8)
+    in_review = np.zeros(len(peaks), dtype=bool)
+    for lo, hi in reviewed:
+        in_review |= (peaks >= lo) & (peaks <= hi)
+    labels[in_review] = NEGATIVE
+    onsets = np.sort(np.asarray(onsets, dtype=np.float64))
+    if len(onsets) and len(peaks):
+        excl = max(float(match_tol_sec), float(exclusion_tol_sec))
+
+        def any_within(tol: float) -> np.ndarray:
+            return np.searchsorted(onsets, peaks + tol, side="right") > np.searchsorted(onsets, peaks - tol, side="left")
+
+        labels[any_within(excl)] = UNKNOWN
+        labels[any_within(float(match_tol_sec))] = POSITIVE
+    return labels
+
+
+def slice_padded_window(data: np.ndarray, start_sample: int, window_samples: int,
+                        pad_samples: int = 0) -> np.ndarray:
+    """Slice ``[start - pad, start + window + pad)`` from continuous ``data``, edge-padding only at ends."""
+    total = window_samples + 2 * pad_samples
+    lo = start_sample - pad_samples
+    hi = lo + total
+    n_samples = data.shape[1]
+    if lo >= 0 and hi <= n_samples:
+        return data[:, lo:hi]
+    clamped_lo = max(lo, 0)
+    clamped_hi = min(hi, n_samples)
+    if clamped_lo >= clamped_hi:
+        return np.zeros((data.shape[0], total), dtype=data.dtype)
+    chunk = data[:, clamped_lo:clamped_hi]
+    left_pad = clamped_lo - lo
+    right_pad = hi - clamped_hi
+    return np.pad(chunk, ((0, 0), (left_pad, right_pad)), mode="edge")
 
 
 # ---------------------------------------------------------------------------- patient-level split
@@ -238,11 +294,12 @@ class WindowDataset(Dataset):
     """Multichannel windows over prepared recordings; one item per (recording, window start)."""
 
     def __init__(self, recordings: list[PreparedRecording], cfg: DataConfig, transform: Transform | None = None,
-                 scale: tuple[float, float] = (0.0, 1.0)):
+                 scale: tuple[float, float] = (0.0, 1.0), is_train: bool = False):
         self.recordings = recordings
         self.cfg = cfg
         self.transform = transform
         self.scale = scale
+        self.is_train = is_train
         index = []
         for r_idx, rec in enumerate(recordings):
             keep = np.ones(len(rec.labels), bool) if cfg.include_unknown else rec.labels != UNKNOWN
@@ -272,8 +329,13 @@ class WindowDataset(Dataset):
         rec = self.recordings[r]
         start_sec = float(rec.starts[w])
         start = int(round(start_sec * self.cfg.sfreq))
+        if self.is_train and self.cfg.train_jitter_sec > 0.0:
+            max_shift = int(round(self.cfg.train_jitter_sec * self.cfg.sfreq))
+            if max_shift > 0:
+                start += int(torch.randint(-max_shift, max_shift + 1, (1,)).item())
         mean, std = self.scale
-        x = (rec.data[:, start:start + self.cfg.window_samples] - mean) / std
+        raw_x = slice_padded_window(rec.data, start, self.cfg.window_samples, self.cfg.context_pad_samples)
+        x = (raw_x - mean) / std
         label = int(rec.labels[w])
         item = {
             "x": torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)),
@@ -350,7 +412,7 @@ class IEDDataModule(L.LightningDataModule):
                 raise ValueError(f"Recordings for patients missing from participants.tsv: {missing}")
         return {i.key: i for i in infos}
 
-    def _prepare(self, info: RecordingInfo) -> PreparedRecording:
+    def _prepare(self, info: RecordingInfo, partition: str = "train") -> PreparedRecording:
         rec = load_recording(info)
         _, raw, ch_names = rec.get_window(0.0, rec.duration_sec)
         data, ch_names = preprocess(raw, ch_names, rec.sfreq, self.cfg, rec.line_freq)
@@ -366,9 +428,42 @@ class IEDDataModule(L.LightningDataModule):
             if self.cfg.unmapped_channels == "error":
                 raise ValueError(msg)
             log.warning("%s (isolated from spatial layers)", msg)
-        starts = np.arange(0.0, duration - self.cfg.window_sec + 1e-9, self.cfg.stride_sec)
-        labels = label_windows(starts, self.cfg.window_sec, ann.onsets, ann.reviewed,
-                               self.cfg.label_edge_sec, self.cfg.label_tolerance_sec)
+        if self.cfg.sampling_mode == "v4_candidates":
+            det_cfg = DetectorConfig(
+                floor_score=self.cfg.stage1_floor_score,
+                bipolar=(self.cfg.reference == "bipolar"),
+                line_freq=rec.line_freq,
+            )
+            cand_df = scan_range(rec, cfg=det_cfg)
+            if self.cfg.stage1_confidence_threshold is not None and not cand_df.empty:
+                filt_cfg = DetectorConfig(
+                    floor_score=self.cfg.stage1_floor_score,
+                    confidence_threshold=float(self.cfg.stage1_confidence_threshold),
+                    bipolar=(self.cfg.reference == "bipolar"),
+                    line_freq=rec.line_freq,
+                )
+                cand_df = rescore_candidates(cand_df, filt_cfg, apply_filters=True)
+            peaks = cand_df["peak_sec"].to_numpy(dtype=np.float64) if not cand_df.empty else np.empty(0, dtype=np.float64)
+            peaks = peaks[(peaks >= 0.0) & (peaks <= duration)]
+            if partition == "train" and self.cfg.stage1_include_missed_positives and len(ann.onsets):
+                onsets = np.asarray(ann.onsets, dtype=np.float64)
+                onsets = onsets[(onsets >= 0.0) & (onsets <= duration)]
+                if len(peaks):
+                    missed = [t for t in onsets if np.min(np.abs(peaks - t)) > self.cfg.stage1_match_tol_sec]
+                else:
+                    missed = list(onsets)
+                if missed:
+                    peaks = np.sort(np.concatenate([peaks, np.asarray(missed, dtype=np.float64)]))
+            starts = peaks - self.cfg.window_sec / 2.0
+            labels = label_candidate_peaks(
+                peaks, ann.onsets, ann.reviewed,
+                match_tol_sec=self.cfg.stage1_match_tol_sec,
+                exclusion_tol_sec=self.cfg.label_tolerance_sec,
+            )
+        else:
+            starts = np.arange(0.0, duration - self.cfg.window_sec + 1e-9, self.cfg.stride_sec)
+            labels = label_windows(starts, self.cfg.window_sec, ann.onsets, ann.reviewed,
+                                   self.cfg.label_edge_sec, self.cfg.label_tolerance_sec)
         return PreparedRecording(info.key, info.subject_id, data, ch_names, starts, labels, ann, layout)
 
     def setup(self, stage: str | None = None) -> None:
@@ -385,10 +480,11 @@ class IEDDataModule(L.LightningDataModule):
             if name in self.datasets:
                 continue
             patients = set(self.split["patients"][name])
-            prepared = [self._prepare(i) for i in self._infos.values() if i.subject_id in patients]
+            prepared = [self._prepare(i, partition=name) for i in self._infos.values() if i.subject_id in patients]
             if name == "train" and self.cfg.normalize == "train" and self.scale is None:
                 self.scale = _fit_scale(prepared)
-            self.datasets[name] = WindowDataset(prepared, self.cfg, self.train_transform if name == "train" else None)
+            self.datasets[name] = WindowDataset(
+                prepared, self.cfg, self.train_transform if name == "train" else None, is_train=(name == "train"))
         for ds in self.datasets.values():
             ds.scale = self.scale or (0.0, 1.0)
 

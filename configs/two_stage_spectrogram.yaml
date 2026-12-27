@@ -1,0 +1,71 @@
+# Two-stage IED detection config:
+#   Stage 1: High-recall unsupervised v4 peak proposer on continuous sEEG (sampling_mode: v4_candidates)
+#   Stage 2: Peak-centered 2D Spectrogram CNN on [-0.5 s, +0.5 s] around each peak (with 0.15 s STFT margin)
+#
+# Run with:
+#   uv run python scripts/train.py --config configs/two_stage_spectrogram.yaml
+#   uv run python scripts/train.py --config configs/two_stage_spectrogram.yaml -o data.root=data/public_bids/ieeg_ieds_bids
+
+seed: 0
+output_dir: outputs/runs
+run_name: null
+run_test: false
+
+data:
+  root: data/ieeg_ieds_bids
+  split_path: outputs/splits/falach_patients_seed0.json  # shared patient split with Models 1 & 2
+  split_seed: 0
+  val_fraction: 0.2
+  test_fraction: 0.2
+  subjects: null
+  sampling_mode: v4_candidates      # Stage-1 v4 continuous peak proposals
+  window_sec: 1.0                   # [-0.5 s, +0.5 s] centered on each candidate peak
+  stride_sec: 0.5                   # unused in v4_candidates mode
+  context_pad_sec: 0.15             # continuous STFT margin on each side (> n_fft/2 = 128 ms) -> zero edge artifacts
+  stage1_floor_score: 0.20          # permissive Stage-1 scan floor
+  stage1_confidence_threshold: 0.50 # high-recall Stage-1 filter (~95% recall while dropping ~65% of raw blips)
+  stage1_match_tol_sec: 0.25        # candidate within ±0.25 s of expert mark -> positive
+  stage1_include_missed_positives: true  # train-only: keep expert marks missed by Stage 1
+  train_jitter_sec: 0.04            # train-only ±40 ms random shift for peak-localization robustness
+  label_edge_sec: 0.1
+  label_tolerance_sec: 0.50         # exclude ambiguous [0.25 s, 0.50 s] buffer around marks from negatives
+  review_coverage: full_recording
+  review_overrides: null
+  unmapped_channels: isolate
+  include_unknown: false
+  sfreq: 1000.0
+  reference: as_recorded            # as_recorded | bipolar
+  l_freq: 0.5
+  h_freq: 200.0
+  notch: true
+  normalize: recording
+  batch_size: 32
+  num_workers: 0
+
+model:
+  name: spectrogram_cnn
+
+optimizer:
+  lr: 0.001
+  weight_decay: 0.0001
+  pos_weight: auto
+
+trainer:
+  max_epochs: 25
+  accelerator: auto
+  devices: 1
+  deterministic: true
+  log_every_n_steps: 10
+
+checkpoint:
+  monitor: val/auprc
+  mode: max
+  save_top_k: 1
+  save_last: true
+
+wandb:
+  mode: offline
+  project: projecta-ied
+  entity: null
+  tags: ["two-stage", "spectrogram"]
+  log_model: false

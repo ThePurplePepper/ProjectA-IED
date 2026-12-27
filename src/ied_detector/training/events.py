@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from ied_detector.training.data import DataConfig, PreparedRecording
+from ied_detector.training.data import DataConfig, PreparedRecording, slice_padded_window
 
 
 @dataclass
@@ -53,6 +53,28 @@ def windows_to_events(starts: np.ndarray, probs: np.ndarray, window_sec: float, 
     events.append(run)
     centres = starts + window_sec / 2
     return np.array([np.average(centres[r], weights=probs[r]) for r in events])
+
+
+def candidates_to_events(centers: np.ndarray, probs: np.ndarray, threshold: float,
+                         merge_gap_sec: float = 0.0) -> np.ndarray:
+    """Filter Stage-1 candidate peak centers by Stage-2 probability, optionally merging close peaks."""
+    centers, probs = np.asarray(centers, np.float64), np.asarray(probs, np.float64)
+    order = np.argsort(centers)
+    centers, probs = centers[order], probs[order]
+    hit = np.flatnonzero(probs >= threshold)
+    if not len(hit):
+        return np.empty(0)
+    if merge_gap_sec <= 0.0:
+        return centers[hit]
+    events, run = [], [hit[0]]
+    for i in hit[1:]:
+        if centers[i] - centers[run[-1]] <= merge_gap_sec:
+            run.append(i)
+        else:
+            events.append(run)
+            run = [i]
+    events.append(run)
+    return np.array([np.average(centers[r], weights=probs[r]) for r in events])
 
 
 def in_intervals(times: np.ndarray, intervals: Iterable[tuple[float, float]]) -> np.ndarray:
@@ -130,12 +152,15 @@ def predict_recording(model: torch.nn.Module, rec: PreparedRecording, cfg: DataC
     model.eval()
     device = next(model.parameters()).device
     n = cfg.window_samples
+    pad = cfg.context_pad_samples
     mean, std = scale
     neighbors = torch.from_numpy(rec.layout.neighbors).to(device)
     out = []
     for i in range(0, len(rec.starts), batch_size):
         idx = [int(round(s * cfg.sfreq)) for s in rec.starts[i:i + batch_size]]
-        x = torch.from_numpy(np.stack([(rec.data[:, j:j + n] - mean) / std for j in idx]).astype(np.float32))
+        x = torch.from_numpy(np.stack([
+            (slice_padded_window(rec.data, j, n, pad) - mean) / std for j in idx
+        ]).astype(np.float32))
         b, c = x.shape[:2]
         mask = torch.ones(b, c, dtype=torch.bool, device=device)
         logits = model(x.to(device), mask, neighbors.expand(b, c, 2))
@@ -148,8 +173,12 @@ def model_eval_recordings(model: torch.nn.Module, recordings: Sequence[PreparedR
     out = []
     for rec in recordings:
         probs = predict_recording(model, rec, cfg, scale)
+        if cfg.sampling_mode == "v4_candidates":
+            centers = np.asarray(rec.starts, np.float64) + cfg.window_sec / 2.0
+            fn = lambda thr, c=centers, p=probs: candidates_to_events(c, p, thr, merge_gap_sec)
+        else:
+            fn = lambda thr, s=rec.starts, p=probs: windows_to_events(s, p, cfg.window_sec, thr, merge_gap_sec)
         out.append(EvalRecording(
             rec.key, rec.subject_id, rec.data.shape[1] / cfg.sfreq, list(rec.annotations.reviewed),
-            np.asarray(rec.annotations.onsets, np.float64),
-            lambda thr, s=rec.starts, p=probs: windows_to_events(s, p, cfg.window_sec, thr, merge_gap_sec)))
+            np.asarray(rec.annotations.onsets, np.float64), fn))
     return out
