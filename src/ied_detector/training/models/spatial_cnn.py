@@ -26,7 +26,12 @@ def gather_neighbors(h: torch.Tensor, channel_mask: torch.Tensor, channel_neighb
     valid = (idx >= 0) & (idx < c) & channel_mask.unsqueeze(-1)
     safe = torch.where(valid, idx, torch.zeros_like(idx))
     valid &= torch.gather(channel_mask, 1, safe.reshape(b, -1)).reshape(b, c, 2)
-    out = torch.gather(h, 1, safe.reshape(b, -1, 1).expand(b, 2 * c, e)).reshape(b, c, 2, e)
+    if h.device.type == "mps" and torch.are_deterministic_algorithms_enabled():
+        # MPS gather backward uses nondeterministic scatter; matrix multiplication avoids it.
+        adjacency = F.one_hot(safe.reshape(b, -1), num_classes=c).to(h.dtype)
+        out = torch.bmm(adjacency, h).reshape(b, c, 2, e)
+    else:
+        out = torch.gather(h, 1, safe.reshape(b, -1, 1).expand(b, 2 * c, e)).reshape(b, c, 2, e)
     return out * valid.unsqueeze(-1).to(h.dtype)
 
 

@@ -50,14 +50,11 @@ class BaseIEDModel(L.LightningModule):
     def _shared_step(self, batch: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         logits = self.batch_logits(batch)
         keep = batch["label_mask"]
-        logits, y = logits[keep], batch["y"][keep]
         pos_weight = self.hparams.pos_weight
         weight = torch.tensor(pos_weight, device=logits.device) if pos_weight else None
-        if logits.numel():
-            loss = F.binary_cross_entropy_with_logits(logits, y, pos_weight=weight)
-        else:
-            loss = logits.sum()
-        return loss, logits, y
+        losses = F.binary_cross_entropy_with_logits(logits, batch["y"], pos_weight=weight, reduction="none")
+        loss = (losses * keep).sum() / keep.sum().clamp_min(1)
+        return loss, logits[keep], batch["y"][keep]
 
     def training_step(self, batch: dict[str, Any], batch_idx: int) -> torch.Tensor:
         loss, _, _ = self._shared_step(batch)

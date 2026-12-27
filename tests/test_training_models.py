@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import lightning as L
 import numpy as np
 import torch
 
@@ -171,6 +172,24 @@ class ModelTest(unittest.TestCase):
         t, s = count(TemporalCNN(**full)), count(SpatialCNN(**full))
         self.assertEqual((t, s), (60753, 73233))  # documented in configs/models/*.yaml
 
+    def test_loss_ignores_unknown_labels(self) -> None:
+        m = model(TemporalCNN, pos_weight=2.0)
+        logits = torch.tensor([0.3, -0.5, 1.2], requires_grad=True)
+        batch = {"y": torch.tensor([1.0, 0.0, 0.0]), "label_mask": torch.tensor([True, False, True])}
+        with mock.patch.object(m, "batch_logits", return_value=logits):
+            loss, kept_logits, kept_labels = m._shared_step(batch)
+            expected = torch.nn.functional.binary_cross_entropy_with_logits(
+                logits[[0, 2]], batch["y"][[0, 2]], pos_weight=torch.tensor(2.0))
+            torch.testing.assert_close(loss, expected)
+            torch.testing.assert_close(kept_logits, logits[[0, 2]])
+            torch.testing.assert_close(kept_labels, batch["y"][[0, 2]])
+            loss.backward()
+            self.assertEqual(float(logits.grad[1]), 0.0)
+            batch["label_mask"][:] = False
+            loss, kept_logits, _ = m._shared_step(batch)
+            self.assertEqual(float(loss), 0.0)
+            self.assertEqual(kept_logits.numel(), 0)
+
 
 class DataLayoutTest(unittest.TestCase):
     def test_batches_carry_neighbors_and_review_overrides(self) -> None:
@@ -199,6 +218,57 @@ class DataLayoutTest(unittest.TestCase):
                         side_effect=lambda names: channel_layout(["EKG", *names[1:]])):
             with self.assertRaisesRegex(ValueError, "without a within-shaft position"):
                 IEDDataModule(foundation.data_config(root, unmapped_channels="error")).setup("fit")
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "MPS not available")
+    def test_mps_training_and_prediction_preserve_timing_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bids"
+            foundation.make_synthetic_bids(root)
+            dm = IEDDataModule(foundation.data_config(root))
+            dm.setup("fit")
+            dm.setup("predict")
+            batch = next(iter(dm.val_dataloader()))
+            predict_batch = next(iter(dm.predict_dataloader()))
+            transferred = dm.transfer_batch_to_device(batch, torch.device("mps"), 0)
+            for key in ("start_sec", "sfreq"):
+                self.assertEqual(transferred[key].device.type, "cpu")
+                self.assertEqual(transferred[key].dtype, torch.float64)
+                torch.testing.assert_close(transferred[key], batch[key], rtol=0, atol=0)
+            for key in ("x", "y", "channel_mask", "channel_neighbors", "label_mask"):
+                self.assertEqual(transferred[key].device.type, "mps")
+
+            for cls in (TemporalCNN, SpatialCNN):
+                with self.subTest(model=cls.__name__):
+                    trainer = L.Trainer(
+                        accelerator="mps", devices=1, max_epochs=1, limit_train_batches=1,
+                        limit_val_batches=1, limit_predict_batches=1, num_sanity_val_steps=1,
+                        deterministic=True, logger=False, enable_checkpointing=False, enable_progress_bar=False,
+                        enable_model_summary=False,
+                    )
+                    net = model(cls).train()
+                    trainer.fit(net, datamodule=dm)
+                    outputs = trainer.predict(net, datamodule=dm)
+                    self.assertTrue(torch.isfinite(outputs[0]["prob"]).all())
+                    self.assertEqual(outputs[0]["start_sec"].dtype, torch.float64)
+                    torch.testing.assert_close(outputs[0]["start_sec"], predict_batch["start_sec"], rtol=0, atol=0)
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "MPS not available")
+    def test_deterministic_mps_neighbors_match_cpu(self) -> None:
+        h = torch.randn(1, 4, 8, requires_grad=True)
+        mask = torch.tensor([[True, True, True, False]])
+        neighbors = torch.tensor([[[-1, 1], [0, 2], [1, 3], [2, -1]]])
+        expected = gather_neighbors(h, mask, neighbors)
+        expected.sum().backward()
+        h_mps = h.detach().to("mps").requires_grad_()
+        deterministic = torch.are_deterministic_algorithms_enabled()
+        try:
+            torch.use_deterministic_algorithms(True)
+            actual = gather_neighbors(h_mps, mask.to("mps"), neighbors.to("mps"))
+            actual.sum().backward()
+        finally:
+            torch.use_deterministic_algorithms(deterministic)
+        torch.testing.assert_close(actual.cpu(), expected)
+        torch.testing.assert_close(h_mps.grad.cpu(), h.grad)
 
 
 class EventEvaluationTest(unittest.TestCase):

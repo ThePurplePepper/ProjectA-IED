@@ -40,6 +40,8 @@ uv run python -m unittest tests.test_training_foundation tests.test_training_mod
   `(batch, channels, samples)` zero-padded to the largest channel count, `channel_mask`, `y`,
   `label_mask`, `channel_neighbors` (see below) and metadata (`recording_key`, `subject_id`,
   `start_sec`, `start_sample`, `sfreq`, `channel_names`) to map predictions back to the source. `dataset.window_table()` lists the same per item.
+  The float64 `start_sec` and `sfreq` metadata stay on CPU when batches move to an accelerator,
+  preserving their precision and allowing Apple MPS, which does not support float64 tensors.
 - **Labeling rule.** Positive if an expert mark lies at least `label_edge_sec` inside the window;
   unknown if a mark is within `label_tolerance_sec` of the window but not inside it centrally; negative
   only inside reviewed time with no nearby mark. Unknown windows are dropped by default or kept with

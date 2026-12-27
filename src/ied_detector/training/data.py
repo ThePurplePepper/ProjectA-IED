@@ -396,6 +396,13 @@ class IEDDataModule(L.LightningDataModule):
     def window_samples(self) -> int:
         return self.cfg.window_samples
 
+    def transfer_batch_to_device(self, batch: dict[str, Any], device: torch.device,
+                                 dataloader_idx: int) -> dict[str, Any]:
+        # MPS cannot store float64; timing metadata is not used by the model and must retain its precision.
+        metadata = {key: batch[key] for key in ("start_sec", "sfreq")}
+        inputs = {key: value for key, value in batch.items() if key not in metadata}
+        return {**super().transfer_batch_to_device(inputs, device, dataloader_idx), **metadata}
+
     def _discover(self) -> dict[str, RecordingInfo]:
         root = Path(self.cfg.root)
         infos = [i for i in discover_recordings(root) if i.recording_id.endswith("_ieeg")]
