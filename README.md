@@ -6,7 +6,7 @@ The project includes a Streamlit GUI for reviewing candidate interictal epilepti
 
 ## Local quick start
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/). On macOS, LightGBM also needs the OpenMP runtime (`brew install libomp`). Then run:
 
 ```sh
 git clone https://github.com/ThePurplePepper/ProjectA-IED.git
